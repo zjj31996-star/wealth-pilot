@@ -1,0 +1,7 @@
+# 海外 VPS 的 Caddy 自动 HTTPS 反代配置
+# 前提：已把 wealth.你的域名.com 的 DNS A 记录解析到你的海外 VPS 公网 IP
+# Caddy 会自动免费申请并续期 Let's Encrypt HTTPS 证书，内存占用仅 ~15MB
+
+wealth.你的域名.com {
+    reverse_proxy 127.0.0.1:18899
+}

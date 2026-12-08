@@ -1,0 +1,15 @@
+# 小豆云电脑穿透客户端配置
+# 在小豆云电脑中使用 ./frpc -c frpc.toml 后台运行
+
+serverAddr = "你的海外VPS公网IP"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "CHANGE_THIS_TO_A_STRONG_RANDOM_TOKEN"
+
+[[proxies]]
+name = "wealthpilot-web"
+type = "http"
+localIP = "127.0.0.1"
+localPort = 8899
+customDomains = ["wealth.你的域名.com"]

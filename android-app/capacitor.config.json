@@ -1,0 +1,13 @@
+{
+  "appId": "com.wealthpilot.app",
+  "appName": "理财成长仓库",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#0b1120"
+  }
+}

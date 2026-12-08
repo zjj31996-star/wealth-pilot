@@ -1,0 +1,18 @@
+{
+  "name": "WealthPilot 理财成长仓库",
+  "short_name": "理财仓库",
+  "description": "个人自用理财学习、逐步加仓与 AI 仓库分析助手",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b1120",
+  "theme_color": "#0b1120",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

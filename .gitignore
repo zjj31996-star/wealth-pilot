@@ -1,0 +1,15 @@
+# 严格防止个人财务数据与本地环境上传到 GitHub（云编译 APK 时保障隐私）
+data/
+*.db
+*.db-wal
+*.db-shm
+.venv/
+venv/
+__pycache__/
+*.pyc
+.env
+android-app/node_modules/
+android-app/www/
+android-app/android/
+*.apk
+deploy/*.local.toml

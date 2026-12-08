@@ -1,0 +1,1674 @@
+const state = {
+  serverUrl: (localStorage.getItem("wp_server_url") || "").replace(/\/+$/, ""),
+  token: localStorage.getItem("wp_token") || "",
+  theme: localStorage.getItem("wp_theme") || "light",
+  hideAmounts: localStorage.getItem("wp_hide") === "1",
+  activeTab: "overview",
+  chartMode: "asset",
+  warehouseSub: "holdings",
+  recordSub: "manual",
+  academySub: "lessons",
+  lessonLevelFilter: "ALL",
+  sectorFilter: "全部",
+  dashboard: null,
+  accounts: [],
+  holdings: [],
+  watchlist: [],
+  dcaPlans: [],
+  drafts: [],
+  transactions: [],
+  allocations: [],
+  knowledge: null,
+  logs: [],
+  backups: [],
+  aiBundle: null,
+  rebalanceSim: null,
+};
+
+const ICONS = {
+  eye: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`,
+  eyeOff: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`,
+  scale: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="3" x2="12" y2="21"/><path d="M5 7h14"/><path d="M3 14l2-7 2 7a2 2 0 0 1-4 0z"/><path d="M17 14l2-7 2 7a2 2 0 0 1-4 0z"/></svg>`,
+  trend: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>`,
+  pie: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/></svg>`,
+  shield: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`,
+  book: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>`,
+  spark: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z"/></svg>`,
+  clock: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>`,
+  wallet: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>`,
+  layers: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>`,
+  database: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>`,
+};
+
+const CATEGORIES = [
+  { key: "cash_fixed", label: "现金与稳健固收" },
+  { key: "broad_index", label: "宽基与稳健指数" },
+  { key: "sector_theme", label: "行业与主题基金" },
+  { key: "gold", label: "黄金避险(ETF/积存金)" },
+];
+
+const EMOTIONS = [
+  { key: "calm", label: "冷静按计划" },
+  { key: "dca", label: "机械定投" },
+  { key: "fomo", label: "怕踏空追高" },
+  { key: "panic", label: "恐慌割肉" },
+  { key: "greedy", label: "贪婪加码" },
+];
+
+const ACTION_LABELS = {
+  buy: "买入加仓",
+  sell: "卖出减仓",
+  deposit: "转入本金",
+  withdraw: "转出资金",
+  dividend: "分红到账",
+  interest: "固收利息",
+};
+
+function applyTheme() {
+  document.documentElement.setAttribute("data-theme", state.theme);
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", state.theme === "dark" ? "#090d16" : "#f3f5f9");
+  const btn = document.getElementById("btnThemeToggle");
+  if (btn) {
+    btn.innerHTML = state.theme === "dark"
+      ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>`
+      : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+  }
+}
+
+function fmtMoney(v, respectHide = false) {
+  if (respectHide && state.hideAmounts) return "¥ ****";
+  const n = Number(v || 0);
+  return "¥" + n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function fmtSigned(v, suffix = "", respectHide = false) {
+  if (respectHide && state.hideAmounts) return "****";
+  const n = Number(v || 0);
+  const sign = n > 0 ? "+" : "";
+  return sign + n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + suffix;
+}
+
+function colorClass(v) {
+  const n = Number(v || 0);
+  return n > 0 ? "up" : n < 0 ? "down" : "";
+}
+
+function esc(str) {
+  return String(str || "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+let toastTimer = null;
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
+}
+
+function buildUrl(path) {
+  const base = state.serverUrl ? state.serverUrl.replace(/\/+$/, "") : "";
+  return base + path;
+}
+
+async function api(path, options = {}) {
+  const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
+  if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
+  const resp = await fetch(buildUrl(path), { ...options, headers });
+  if (resp.status === 401) {
+    state.token = "";
+    localStorage.removeItem("wp_token");
+    showLock();
+    throw new Error("登录状态失效，请重新解锁");
+  }
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.detail || `请求失败 (${resp.status})`);
+  return data;
+}
+
+function showLock() {
+  document.getElementById("loginServerUrl").value = state.serverUrl;
+  document.getElementById("lockScreen").classList.remove("hidden");
+  document.getElementById("appShell").classList.add("hidden");
+}
+
+function showApp() {
+  document.getElementById("lockScreen").classList.add("hidden");
+  document.getElementById("appShell").classList.remove("hidden");
+}
+
+function openModal(title, html) {
+  document.getElementById("modalTitle").textContent = title;
+  document.getElementById("modalBody").innerHTML = html;
+  document.getElementById("modalBackdrop").classList.remove("hidden");
+}
+
+function closeModal() {
+  document.getElementById("modalBackdrop").classList.add("hidden");
+}
+
+// ---------- Refined Vector Charts ----------
+function renderDonutSVG(allocs) {
+  const items = allocs.filter((a) => a.value > 0);
+  const total = items.reduce((s, a) => s + a.value, 0);
+  if (total <= 0) {
+    return `<svg width="112" height="112" viewBox="0 0 120 120">
+      <circle cx="60" cy="60" r="45" fill="none" stroke="var(--surface-hover)" stroke-width="13"/>
+      <text x="60" y="64" text-anchor="middle" fill="var(--text-muted)" font-size="11">暂无持仓</text>
+    </svg>`;
+  }
+  const r = 45, circ = 2 * Math.PI * r;
+  let offset = 0;
+  const segs = items.map((a) => {
+    const len = Math.max(2, (a.value / total) * circ - 2);
+    const svg = `<circle cx="60" cy="60" r="${r}" fill="none" stroke="${a.color}" stroke-width="13"
+      stroke-dasharray="${len.toFixed(2)} ${(circ - len).toFixed(2)}"
+      stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 60 60)" />`;
+    offset += (a.value / total) * circ;
+    return svg;
+  }).join("");
+  return `<svg width="112" height="112" viewBox="0 0 120 120">
+    ${segs}
+    <text x="60" y="56" text-anchor="middle" fill="var(--text-muted)" font-size="10">已配置</text>
+    <text x="60" y="72" text-anchor="middle" fill="var(--text)" font-size="14" font-weight="700">${items.length} / 4类</text>
+  </svg>`;
+}
+
+function renderGrowthSVG(snaps, mode) {
+  if (!snaps || snaps.length < 2) {
+    return `<div class="muted" style="text-align:center; padding: 28px 0;">积累 2 天以上快照后自动呈现成长曲线</div>`;
+  }
+  const w = 440, h = 166, padL = 46, padR = 14, padT = 16, padB = 26;
+  const plotW = w - padL - padR, plotH = h - padT - padB;
+  const seriesA = snaps.map((s) => (mode === "nav" ? Number(s.unit_nav) : Number(s.total_assets)));
+  const seriesB = mode === "nav" ? null : snaps.map((s) => Number(s.net_principal));
+  const allVals = seriesB ? seriesA.concat(seriesB) : seriesA;
+  let minV = Math.min(...allVals), maxV = Math.max(...allVals);
+  if (Math.abs(maxV - minV) < 1e-6) { minV *= 0.95; maxV = maxV * 1.05 + 1; }
+  else { const p = (maxV - minV) * 0.14; minV = Math.max(0, minV - p); maxV += p; }
+  const xOf = (i) => padL + (i / (snaps.length - 1)) * plotW;
+  const yOf = (v) => padT + plotH - ((v - minV) / (maxV - minV)) * plotH;
+  const smoothPath = (arr) => {
+    const pts = arr.map((v, i) => [xOf(i), yOf(v)]);
+    let d = `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
+    for (let i = 1; i < pts.length; i++) {
+      const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
+      const cx = ((x0 + x1) / 2).toFixed(1);
+      d += ` C${cx},${y0.toFixed(1)} ${cx},${y1.toFixed(1)} ${x1.toFixed(1)},${y1.toFixed(1)}`;
+    }
+    return d;
+  };
+  const pathA = smoothPath(seriesA);
+  const areaA = `${pathA} L${xOf(snaps.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)} L${padL},${(padT + plotH).toFixed(1)} Z`;
+  const pathB = seriesB ? smoothPath(seriesB) : "";
+  const fmtAxis = (v) => (mode === "nav" ? v.toFixed(3) : v >= 10000 ? (v / 10000).toFixed(1) + "万" : v.toFixed(0));
+  const lastX = xOf(snaps.length - 1).toFixed(1);
+  const lastY = yOf(seriesA[seriesA.length - 1]).toFixed(1);
+
+  return `<svg viewBox="0 0 ${w} ${h}" style="width:100%; height:auto; display:block;">
+    <defs><linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2563eb" stop-opacity="0.22"/><stop offset="100%" stop-color="#2563eb" stop-opacity="0"/>
+    </linearGradient></defs>
+    <line x1="${padL}" y1="${padT}" x2="${w - padR}" y2="${padT}" stroke="var(--border)"/>
+    <line x1="${padL}" y1="${padT + plotH / 2}" x2="${w - padR}" y2="${padT + plotH / 2}" stroke="var(--border)" stroke-dasharray="3 4"/>
+    <line x1="${padL}" y1="${padT + plotH}" x2="${w - padR}" y2="${padT + plotH}" stroke="var(--border-strong)"/>
+    <text x="${padL - 8}" y="${padT + 4}" text-anchor="end" fill="var(--text-muted)" font-size="10">${fmtAxis(maxV)}</text>
+    <text x="${padL - 8}" y="${padT + plotH / 2 + 4}" text-anchor="end" fill="var(--text-muted)" font-size="10">${fmtAxis((maxV + minV) / 2)}</text>
+    <text x="${padL - 8}" y="${padT + plotH + 4}" text-anchor="end" fill="var(--text-muted)" font-size="10">${fmtAxis(minV)}</text>
+    <path d="${areaA}" fill="url(#areaGrad)"/>
+    ${pathB ? `<path d="${pathB}" fill="none" stroke="var(--text-muted)" stroke-width="1.6" stroke-dasharray="4 4"/>` : ""}
+    <path d="${pathA}" fill="none" stroke="#2563eb" stroke-width="2.6" stroke-linecap="round"/>
+    <circle cx="${lastX}" cy="${lastY}" r="4" fill="#2563eb" stroke="var(--surface)" stroke-width="2"/>
+    <text x="${padL}" y="${h - 6}" fill="var(--text-muted)" font-size="10">${snaps[0].snap_date.slice(5)}</text>
+    <text x="${w - padR}" y="${h - 6}" text-anchor="end" fill="var(--text-muted)" font-size="10">${snaps[snaps.length - 1].snap_date.slice(5)}</text>
+  </svg>`;
+}
+
+// ---------- Data Loading ----------
+async function refreshAll() {
+  const [dash, accounts, holdings, watchlist, dcaPlans, drafts, txs, allocs, knowledge, logs, backups] = await Promise.all([
+    api("/api/dashboard"),
+    api("/api/accounts"),
+    api("/api/holdings"),
+    api("/api/watchlist"),
+    api("/api/dca-plans"),
+    api("/api/drafts?status=pending"),
+    api("/api/transactions?limit=100"),
+    api("/api/allocations"),
+    api("/api/knowledge"),
+    api("/api/learning-logs"),
+    api("/api/backups").catch(() => []),
+  ]);
+  state.dashboard = dash;
+  state.accounts = accounts;
+  state.holdings = holdings;
+  state.watchlist = watchlist;
+  state.dcaPlans = dcaPlans;
+  state.drafts = drafts;
+  state.transactions = txs;
+  state.allocations = allocs;
+  state.knowledge = knowledge;
+  state.logs = logs;
+  state.backups = backups;
+
+  if (!state.rebalanceSim) {
+    state.rebalanceSim = await api(`/api/rebalance/simulate?new_cash=${dash.settings.monthly_budget || 2000}`);
+  }
+
+  document.getElementById("topbarSub").textContent = `小豆私有库 · ${dash.summary.as_of.slice(5)}`;
+  const badge = document.getElementById("draftBadge");
+  if (drafts.length > 0) {
+    badge.textContent = drafts.length;
+    badge.classList.remove("hidden");
+  } else {
+    badge.classList.add("hidden");
+  }
+  renderActiveTab();
+}
+
+function switchTab(tab) {
+  state.activeTab = tab;
+  document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("hidden", p.id !== `tab-${tab}`));
+  renderActiveTab();
+}
+
+function renderActiveTab() {
+  if (!state.dashboard) return;
+  if (state.activeTab === "overview") renderOverview();
+  if (state.activeTab === "warehouse") renderWarehouse();
+  if (state.activeTab === "record") renderRecord();
+  if (state.activeTab === "academy") renderAcademy();
+  if (state.activeTab === "settings") renderSettings();
+}
+
+// ---------- TAB 1: Overview ----------
+function renderOverview() {
+  const s = state.dashboard.summary;
+  const pwdWarn = state.dashboard.settings.password_is_default
+    ? `<div class="action-banner warn-strip">
+        <div><strong style="font-size:13px;">当前仍为默认密码 (123456)</strong><div class="muted">建议尽快在「我的」中修改访问密码</div></div>
+        <button class="btn btn-xs btn-ghost" onclick="switchTab('settings')">去修改</button>
+      </div>`
+    : "";
+
+  const draftNotice =
+    s.pending_drafts_count > 0
+      ? `<div class="action-banner">
+          <div><strong style="font-size:13px;">小豆草稿箱有 ${s.pending_drafts_count} 笔待核对</strong><div class="muted">核对金额与份额无误后一键正式入账</div></div>
+          <button class="btn btn-xs" onclick="goDrafts()">去核对</button>
+        </div>`
+      : "";
+
+  const emptyGuide =
+    s.total_assets === 0
+      ? `<div class="card">
+          <div class="card-title" style="margin-bottom:6px;">开启你的个人理财成长仓库</div>
+          <div class="sec-text" style="margin-bottom:14px;">仓库目前为空。可先加载一份含「能源/PCB研学卡 + 积存金 + 定投 + 小豆草稿」的演示仓库体验，或直接录入真实资产。</div>
+          <div class="form-row">
+            <button class="btn" onclick="loadDemo()">加载演示仓库</button>
+            <button class="btn btn-ghost" onclick="switchTab('record')">录入第一笔</button>
+          </div>
+        </div>`
+      : "";
+
+  const dueDcaHtml = s.due_dca_plans.length
+    ? `<div class="card">
+        <div class="card-header"><h3 class="card-title">${ICONS.clock} 待执行定投 (${s.due_dca_plans.length})</h3></div>
+        ${s.due_dca_plans
+          .map(
+            (p) => `<div class="list-item" style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
+              <div>
+                <div style="font-weight:700;">${esc(p.holding_name)} <span class="pill" style="margin-left:4px;">${esc(p.holding_sector)}</span></div>
+                <div class="muted" style="margin-top:2px;">${p.frequency === "monthly" ? `每月 ${p.day_of_period} 日` : `每周 ${p.day_of_period}`} · 计划 ${fmtMoney(p.amount)}</div>
+              </div>
+              <button class="btn btn-xs" onclick="confirmExecuteDca(${p.id})">一键定投</button>
+            </div>`
+          )
+          .join("")}
+      </div>`
+    : "";
+
+  const lesson = s.today_lesson;
+  const todayLessonCard = lesson
+    ? `<div class="card lesson-spotlight">
+        <div class="card-header" style="margin-bottom:8px;">
+          <span class="pill pill-gold">今日一课 · ${esc(lesson.level)} ${esc(lesson.topic)}</span>
+          <span class="muted">进度 ${s.knowledge_stats.mastered}/${s.knowledge_stats.total}</span>
+        </div>
+        <div style="font-weight:700; font-size:15px; margin-bottom:5px;">${esc(lesson.title)}</div>
+        <div class="sec-text" style="margin-bottom:12px;">${esc(lesson.summary.slice(0, 74))}...</div>
+        <button class="btn btn-sm btn-soft btn-full" onclick="openKnowledgeDetail(${lesson.id})">花 3 分钟读完并记笔记</button>
+      </div>`
+    : "";
+
+  const rebalPlan = state.rebalanceSim
+    ? state.rebalanceSim.plan
+        .map(
+          (p) => `<div class="legend-row">
+            <span><i class="legend-dot" style="background:${p.color}"></i>${p.label}</span>
+            <span class="num"><b class="${p.suggested_add > 0 ? "up" : "muted"}">${fmtMoney(p.suggested_add)}</b> <span class="muted">→ ${p.after_pct}%</span></span>
+          </div>`
+        )
+        .join("")
+    : "";
+
+  const eqPct = Math.min(100, s.equity_ratio);
+  const eqOver = s.equity_ratio > s.risk_max_equity_pct;
+  const alertsHtml = s.alerts
+    .map((a) => `<div class="alert-item alert-${a.level}"><strong>${esc(a.title)}</strong>${esc(a.detail)}</div>`)
+    .join("");
+
+  const allocRows = s.allocations
+    .map(
+      (a) => `<div class="legend-row">
+        <span><i class="legend-dot" style="background:${a.color}"></i>${a.label}</span>
+        <span class="num"><b>${a.actual_pct}%</b> <span class="muted">/ 目标 ${a.target_pct}%</span></span>
+      </div>`
+    )
+    .join("");
+
+  document.getElementById("tab-overview").innerHTML = `
+    ${pwdWarn}
+    ${draftNotice}
+    ${emptyGuide}
+
+    <div class="card hero-card">
+      <div class="hero-top">
+        <button class="hero-eye-btn" onclick="toggleHideAmounts()">
+          <span>总资产 (CNY)</span>
+          ${state.hideAmounts ? ICONS.eyeOff : ICONS.eye}
+        </button>
+        <span class="hero-day-pill num ${colorClass(s.day_profit)}">今日 ${fmtSigned(s.day_profit, "", true)}</span>
+      </div>
+      <div class="hero-value num">${fmtMoney(s.total_assets, true)}</div>
+      <div class="hero-kpi-grid">
+        <div class="hero-kpi">
+          <div class="k-label">净投入本金</div>
+          <div class="k-val num">${fmtMoney(s.net_principal, true)}</div>
+          <div class="k-sub">现金 ${fmtMoney(s.total_cash, true)}</div>
+        </div>
+        <div class="hero-kpi">
+          <div class="k-label">累计总盈亏</div>
+          <div class="k-val num ${colorClass(s.total_profit)}">${fmtSigned(s.total_profit, "", true)}</div>
+          <div class="k-sub num ${colorClass(s.total_return_pct)}">${fmtSigned(s.total_return_pct, "%")}</div>
+        </div>
+        <div class="hero-kpi">
+          <div class="k-label">XIRR 年化</div>
+          <div class="k-val num ${s.xirr_pct !== null ? colorClass(s.xirr_pct) : ""}">${s.xirr_pct !== null ? fmtSigned(s.xirr_pct, "%") : "积累中"}</div>
+          <div class="k-sub num">回撤 ${s.max_drawdown_pct}%</div>
+        </div>
+      </div>
+    </div>
+
+    ${todayLessonCard}
+    ${dueDcaHtml}
+
+    <div class="card">
+      <div class="card-header">
+        <h3 class="card-title">${ICONS.scale} 增量再平衡测算</h3>
+        <span class="muted">不卖旧仓 · 新钱调仓</span>
+      </div>
+      <div class="inline-input-btn" style="margin-bottom:14px;">
+        <input type="number" id="rebalCashInput" value="${state.rebalanceSim ? state.rebalanceSim.new_cash : s.monthly_budget}" placeholder="输入下笔准备投入金额" />
+        <button class="btn btn-sm" onclick="runRebalanceCalc()">测算分配</button>
+      </div>
+      ${rebalPlan}
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h3 class="card-title">${ICONS.trend} 成长与投入曲线</h3>
+        <div style="display:flex; gap:5px;">
+          <button class="btn btn-xs ${state.chartMode === "asset" ? "" : "btn-ghost"}" onclick="setChartMode('asset')">资产/本金</button>
+          <button class="btn btn-xs ${state.chartMode === "nav" ? "" : "btn-ghost"}" onclick="setChartMode('nav')">个人净值</button>
+        </div>
+      </div>
+      <div>${renderGrowthSVG(s.snapshots, state.chartMode)}</div>
+      <div class="muted" style="margin-top:8px;">
+        ${state.chartMode === "asset" ? "蓝实线为总资产，灰虚线为累计投入本金" : "基金单位净值法（基准 1.000），剔除加仓干扰衡量真实投资水平"}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h3 class="card-title">${ICONS.pie} 四大类配置</h3>
+        <span class="pill pill-primary">${esc(s.stage.name)}</span>
+      </div>
+      <div class="donut-layout" style="margin-bottom:14px;">
+        ${renderDonutSVG(s.allocations)}
+        <div class="donut-legend">${allocRows}</div>
+      </div>
+      <div class="divider-top">
+        <div style="display:flex; justify-content:space-between; font-size:12px;">
+          <span class="sec-text">权益基金占比护栏</span>
+          <span class="num ${eqOver ? "up" : ""}"><b>${s.equity_ratio}%</b> / 上限 ${s.risk_max_equity_pct}%</span>
+        </div>
+        <div class="bar-track"><div class="bar-fill ${eqOver ? "danger" : ""}" style="width:${eqPct}%"></div></div>
+        <div class="muted">${esc(s.stage.tip)}</div>
+      </div>
+    </div>
+
+    ${alertsHtml ? `<div class="card"><div class="card-header"><h3 class="card-title">${ICONS.shield} 纪律与风险提醒</h3></div>${alertsHtml}</div>` : ""}
+  `;
+}
+
+window.toggleHideAmounts = () => {
+  state.hideAmounts = !state.hideAmounts;
+  localStorage.setItem("wp_hide", state.hideAmounts ? "1" : "0");
+  renderOverview();
+};
+window.setChartMode = (m) => { state.chartMode = m; renderOverview(); };
+window.goDrafts = () => { state.recordSub = "drafts"; switchTab("record"); };
+window.runRebalanceCalc = async () => {
+  const val = Number(document.getElementById("rebalCashInput").value || 0);
+  state.rebalanceSim = await api(`/api/rebalance/simulate?new_cash=${val}`);
+  renderOverview();
+};
+window.confirmExecuteDca = (planId) => {
+  const p = state.dcaPlans.find((x) => x.id === planId);
+  if (!p) return;
+  openModal(
+    `执行定投 · ${p.holding_name}`,
+    `<form id="execDcaForm">
+      <div class="form-row">
+        <div class="form-group"><label>本次投入金额 (¥)</label><input type="number" step="0.01" name="amount" value="${p.amount}" required /></div>
+        <div class="form-group"><label>成交净值/价格</label><input type="number" step="0.0001" name="price" value="${p.holding_price}" required /></div>
+      </div>
+      <div class="form-group"><label>资金来源</label>
+        <select name="as_new_principal"><option value="1">新投入资金（计入新增本金）</option><option value="0">从账户闲置现金扣款</option></select>
+      </div>
+      <button type="submit" class="btn btn-full">确认定投入账</button>
+    </form>`
+  );
+  document.getElementById("execDcaForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api(`/api/dca-plans/${planId}/execute`, {
+        method: "POST",
+        body: JSON.stringify({ amount: Number(fd.get("amount")), price: Number(fd.get("price")), as_new_principal: fd.get("as_new_principal") === "1" }),
+      });
+      closeModal();
+      toast("定投已入账");
+      await refreshAll();
+    } catch (err) { toast(err.message); }
+  };
+};
+
+// ---------- TAB 2: Warehouse ----------
+function renderWarehouse() {
+  const activeHoldings = state.holdings.filter((h) => h.shares > 0);
+  const subBar = `<div class="seg-tabs">
+    <button class="seg-btn ${state.warehouseSub === "holdings" ? "active" : ""}" onclick="setWarehouseSub('holdings')">正式持仓 (${activeHoldings.length})</button>
+    <button class="seg-btn ${state.warehouseSub === "watchlist" ? "active" : ""}" onclick="setWarehouseSub('watchlist')">板块研学与模拟 (${state.watchlist.length})</button>
+  </div>`;
+
+  if (state.warehouseSub === "holdings") {
+    const accCards = state.accounts
+      .map(
+        (a) => `<div class="account-card" onclick="openEditAccount(${a.id})">
+          <div style="font-weight:700; font-size:13px;">${esc(a.name)}</div>
+          <div class="num" style="font-size:17px; font-weight:800; margin:6px 0 2px;">${fmtMoney(a.total_value, true)}</div>
+          <div class="muted">闲置现金 ${fmtMoney(a.cash_balance, true)}</div>
+        </div>`
+      )
+      .join("");
+
+    const sectors = ["全部", ...new Set(activeHoldings.map((h) => h.sector))];
+    const secChips = sectors
+      .map((sec) => `<button class="chip ${state.sectorFilter === sec ? "active" : ""}" onclick="setSectorFilter('${esc(sec)}')">${esc(sec)}</button>`)
+      .join("");
+    const filtered = state.sectorFilter === "全部" ? activeHoldings : activeHoldings.filter((h) => h.sector === state.sectorFilter);
+
+    const holdingCards = filtered.length
+      ? filtered
+          .map(
+            (h) => `<div class="list-item clickable" onclick="openEditHolding(${h.id})">
+              <div class="list-top">
+                <div>
+                  <div style="font-weight:700; font-size:15px;">${esc(h.name)} <span class="muted num">${esc(h.code)}</span></div>
+                  <div style="margin-top:5px; display:flex; gap:5px; flex-wrap:wrap;">
+                    <span class="pill pill-primary">#${esc(h.sector)}</span>
+                    <span class="pill">${esc(h.account_name)}</span>
+                  </div>
+                </div>
+                <div style="text-align:right;">
+                  <div class="num" style="font-weight:800; font-size:15px;">${fmtMoney(h.market_value, true)}</div>
+                  <span class="pill ${h.unrealized_pnl >= 0 ? "pill-up" : "pill-down"} num" style="margin-top:4px;">
+                    ${fmtSigned(h.unrealized_pnl, "", true)} (${fmtSigned(h.unrealized_pnl_pct, "%")})
+                  </span>
+                </div>
+              </div>
+              <div class="muted divider-top num" style="display:flex; justify-content:space-between; font-size:11.5px;">
+                <span>持有 ${Number(h.shares).toFixed(2)}${esc(h.unit_label)} · 成本 ${Number(h.avg_cost).toFixed(4)}</span>
+                <span>现价 ${Number(h.current_price).toFixed(4)} (<b class="${colorClass(h.day_pct)}">${fmtSigned(h.day_pct, "%")}</b>)</span>
+              </div>
+              ${h.thesis ? `<div class="muted" style="margin-top:6px;">建仓逻辑：${esc(h.thesis)}</div>` : ""}
+            </div>`
+          )
+          .join("")
+      : `<div class="muted" style="text-align:center; padding:26px 0;">暂无持仓，可去「记账」录入或让小豆帮您直接编辑导入</div>`;
+
+    document.getElementById("tab-warehouse").innerHTML = `
+      ${subBar}
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">${ICONS.wallet} 资金账户</h3>
+          <button class="btn btn-xs btn-ghost" onclick="openCreateAccount()">新增账户</button>
+        </div>
+        <div class="scroll-x">${accCards}</div>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">${ICONS.layers} 基金与黄金持仓</h3>
+          <button class="btn btn-xs" onclick="openCreateHolding()">新增标的</button>
+        </div>
+        <div class="chip-group" style="margin-bottom:12px;">${secChips}</div>
+        ${holdingCards}
+      </div>
+    `;
+  } else {
+    const wCards = state.watchlist.length
+      ? state.watchlist
+          .map((w) => {
+            const pctHigh = w.year_percentile !== null && w.year_percentile >= 80;
+            const simText = w.sim_enabled
+              ? `0 元模拟观察中（${w.sim_start_date} @ ${w.sim_entry_price}）：<b class="${colorClass(w.sim_pnl_pct)} num">${w.sim_pnl_pct !== null ? fmtSigned(w.sim_pnl_pct, "%") : "计算中"}</b>`
+              : `暂未开启 0 元纸面模拟`;
+            return `<div class="list-item">
+              <div class="list-top">
+                <div>
+                  <span class="pill pill-primary">#${esc(w.sector)}</span>
+                  <span class="pill" style="margin-left:4px;">${esc(w.cycle_type)}</span>
+                  <div style="font-weight:700; font-size:15px; margin-top:5px;">${esc(w.name)} <span class="muted num">${esc(w.code)}</span></div>
+                </div>
+                <div style="text-align:right;">
+                  <div class="num" style="font-weight:800; font-size:15px;">${w.current_price ? Number(w.current_price).toFixed(4) : "--"}</div>
+                  <div class="muted">目标位 ${w.target_entry_price || "未设"}</div>
+                </div>
+              </div>
+
+              <div class="step-row">
+                <div class="step-box ${w.step_card_done ? "done" : ""}">1.研学卡</div>
+                <div class="step-box ${w.step_risk_checked ? "done" : ""}">2.1年排雷</div>
+                <div class="step-box ${w.sim_enabled ? "done" : ""}">3.模拟期</div>
+                <div class="step-box ${w.status === "entered" ? "done" : ""}">4.试水仓</div>
+              </div>
+
+              ${w.plain_intro ? `<div class="sec-text" style="margin-bottom:5px;"><b>核心逻辑：</b>${esc(w.plain_intro)}</div>` : ""}
+              ${w.key_indicators ? `<div class="muted" style="margin-bottom:4px;"><b>观察硬指标：</b>${esc(w.key_indicators)}</div>` : ""}
+              ${w.main_risks ? `<div class="muted up" style="margin-bottom:4px;"><b>主要风险：</b>${esc(w.main_risks)}</div>` : ""}
+
+              <div class="risk-meter">
+                <div class="risk-cell">
+                  <div class="muted" style="font-size:10.5px;">近 1 年涨跌</div>
+                  <div class="num ${colorClass(w.year_return_pct)}" style="font-weight:700; margin-top:2px;">${w.year_return_pct !== null ? fmtSigned(w.year_return_pct, "%") : "待体检"}</div>
+                </div>
+                <div class="risk-cell">
+                  <div class="muted" style="font-size:10.5px;">最大回撤</div>
+                  <div class="num warn" style="font-weight:700; margin-top:2px;">${w.year_max_drawdown_pct !== null ? "-" + w.year_max_drawdown_pct + "%" : "待体检"}</div>
+                </div>
+                <div class="risk-cell">
+                  <div class="muted" style="font-size:10.5px;">1 年分位</div>
+                  <div class="num ${pctHigh ? "up" : "down"}" style="font-weight:700; margin-top:2px;">${w.year_percentile !== null ? w.year_percentile + "%" : "待体检"}</div>
+                </div>
+              </div>
+
+              <div class="muted divider-top" style="margin-bottom:10px;">${simText}</div>
+              <div style="display:grid; grid-template-columns:1fr 1fr; gap:7px;">
+                <button class="btn btn-xs btn-ghost" onclick="analyzeWatchlist1Y(${w.id})">近 1 年排雷体检</button>
+                <button class="btn btn-xs btn-ghost" onclick="toggleSimWatchlist(${w.id})">${w.sim_enabled ? "重置模拟起点" : "0 元模拟观察"}</button>
+                <button class="btn btn-xs btn-soft" onclick="copySectorPrompt('${esc(w.sector)}')">让小豆写研学卡</button>
+                <button class="btn btn-xs" onclick="openPromoteWatchlist(${w.id})">闯关试水进场</button>
+              </div>
+            </div>`;
+          })
+          .join("")
+      : `<div class="muted" style="text-align:center; padding:26px 0;">遇到不懂的板块（如能源、PCB），先加入研学池，学懂排雷后再决定是否试水</div>`;
+
+    document.getElementById("tab-warehouse").innerHTML = `
+      ${subBar}
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">${ICONS.spark} 板块研学与模拟观察</h3>
+          <button class="btn btn-xs" onclick="openCreateWatchlist()">探索新板块</button>
+        </div>
+        <div class="muted" style="margin-bottom:12px;">先让小豆拆解板块逻辑、看近 1 年最大回撤与分位，0 元模拟观察后再轻仓进场。</div>
+        ${wCards}
+      </div>
+    `;
+  }
+}
+
+window.setWarehouseSub = (sub) => { state.warehouseSub = sub; renderWarehouse(); };
+window.setSectorFilter = (sec) => { state.sectorFilter = sec; renderWarehouse(); };
+
+window.openCreateWatchlist = () => {
+  openModal(
+    "探索新板块（先研学排雷）",
+    `<form id="watchForm">
+      <div class="form-row">
+        <div class="form-group"><label>细分板块名</label><input type="text" name="sector" placeholder="如 能源 / PCB / 有色" required /></div>
+        <div class="form-group"><label>周期属性</label>
+          <select name="cycle_type"><option value="强周期+高股息">强周期+高股息</option><option value="高弹性成长景气">高弹性成长景气</option><option value="稳健防守">稳健防守</option></select>
+        </div>
+      </div>
+      <div class="form-group">
+        <label>代表 ETF/基金代码（用于拉近 1 年回撤与分位）</label>
+        <div class="inline-input-btn">
+          <input type="text" id="wCode" name="code" placeholder="如 159930 或 515050" />
+          <button type="button" class="btn btn-sm btn-ghost" onclick="lookupWatchCode()">查行情</button>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>标的名称</label><input type="text" id="wName" name="name" required /></div>
+        <div class="form-group"><label>行情源</label><select id="wMarket" name="market"><option value="cn_etf">场内 ETF</option><option value="cn_fund">场外基金</option></select></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>现价</label><input type="number" step="0.0001" id="wPrice" name="current_price" value="0" /></div>
+        <div class="form-group"><label>心理目标进场价</label><input type="number" step="0.0001" name="target_entry_price" placeholder="选填" /></div>
+      </div>
+      <div class="form-group"><label>人话逻辑（可先留空由小豆补充）</label><textarea name="plain_intro" rows="2"></textarea></div>
+      <div class="form-group"><label>核心观察硬指标</label><input type="text" name="key_indicators" /></div>
+      <div class="form-group"><label>主要风险与历史大坑</label><input type="text" name="main_risks" /></div>
+      <button type="submit" class="btn btn-full">加入研学观察池</button>
+    </form>`
+  );
+  document.getElementById("watchForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api("/api/watchlist", {
+        method: "POST",
+        body: JSON.stringify({
+          sector: fd.get("sector"), code: fd.get("code") || "", name: fd.get("name"),
+          market: fd.get("market"), cycle_type: fd.get("cycle_type"),
+          current_price: Number(fd.get("current_price") || 0),
+          target_entry_price: fd.get("target_entry_price") ? Number(fd.get("target_entry_price")) : null,
+          plain_intro: fd.get("plain_intro") || "", key_indicators: fd.get("key_indicators") || "", main_risks: fd.get("main_risks") || "",
+        }),
+      });
+      closeModal();
+      toast("已加入板块研学观察池");
+      await refreshAll();
+    } catch (err) { toast(err.message); }
+  };
+};
+
+window.lookupWatchCode = async () => {
+  const c = document.getElementById("wCode").value.trim();
+  if (!c) return toast("请输入 6 位代码");
+  try {
+    const q = await api(`/api/market/lookup?code=${encodeURIComponent(c)}&market=auto`);
+    document.getElementById("wName").value = q.name || c;
+    document.getElementById("wPrice").value = q.current_price;
+    if (q.detected_market) document.getElementById("wMarket").value = q.detected_market;
+    toast(`已获取：${q.name} (${q.current_price})`);
+  } catch (err) { toast(err.message); }
+};
+
+window.analyzeWatchlist1Y = async (id) => {
+  toast("正在拉取近 1 年历史行情做排雷体检...");
+  try {
+    const res = await api(`/api/watchlist/${id}/analyze-1y`, { method: "POST" });
+    toast(`体检完成：1 年回撤 -${res.stats.year_max_drawdown_pct}%，分位 ${res.stats.year_percentile}%`);
+    await refreshAll();
+  } catch (err) { toast(err.message); }
+};
+
+window.toggleSimWatchlist = async (id) => {
+  const w = state.watchlist.find((x) => x.id === id);
+  if (!w) return;
+  if (!w.current_price || w.current_price <= 0) return toast("请先点「近 1 年排雷体检」获取现价");
+  await api(`/api/watchlist/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ sim_enabled: 1, sim_start_date: new Date().toISOString().slice(0, 10), sim_entry_price: w.current_price, sim_amount: 1000, status: "simulating" }),
+  });
+  toast(`已开启 0 元模拟建仓（虚拟 ¥1,000 @ ${w.current_price}）`);
+  await refreshAll();
+};
+
+window.copySectorPrompt = async (sector) => {
+  const res = await api(`/api/watchlist/sector-prompt?sector=${encodeURIComponent(sector)}`);
+  await navigator.clipboard.writeText(res.prompt);
+  toast(`已复制【${sector}】研学指令，直接发给小豆即可`);
+};
+
+window.openPromoteWatchlist = (id) => {
+  const w = state.watchlist.find((x) => x.id === id);
+  if (!w) return;
+  const accOpts = state.accounts.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+  openModal(
+    `进场前风控 3 问 · ${w.name}`,
+    `<form id="promoteForm">
+      <div class="alert-item alert-warning">
+        <strong>请先确认 3 条试水纪律：</strong>
+        <label style="display:block; margin:6px 0;"><input type="checkbox" required /> 已知晓其近 1 年最大回撤（${w.year_max_drawdown_pct ? "-" + w.year_max_drawdown_pct + "%" : "待体检"}），能承受浮亏</label>
+        <label style="display:block; margin:6px 0;"><input type="checkbox" required /> 闲钱小额试水，不超单板块建议上限（≤ ${w.suggested_max_pct}%）</label>
+        <label style="display:block; margin:6px 0;"><input type="checkbox" required /> 分批金字塔建仓，绝不一笔梭哈</label>
+      </div>
+      <div class="form-group"><label>买入账户</label><select name="account_id">${accOpts}</select></div>
+      <div class="form-row">
+        <div class="form-group"><label>首笔试水金额 (¥)</label><input type="number" step="0.01" name="amount" value="500" required /></div>
+        <div class="form-group"><label>成交单价</label><input type="number" step="0.0001" name="price" value="${w.current_price || 1}" required /></div>
+      </div>
+      <button type="submit" class="btn btn-full">通过闯关 · 转为正式持仓</button>
+    </form>`
+  );
+  document.getElementById("promoteForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api(`/api/watchlist/${id}/promote`, {
+        method: "POST",
+        body: JSON.stringify({ account_id: Number(fd.get("account_id")), amount: Number(fd.get("amount")), price: Number(fd.get("price")), as_new_principal: true }),
+      });
+      closeModal();
+      toast("已转为正式持仓");
+      state.warehouseSub = "holdings";
+      await refreshAll();
+    } catch (err) { toast(err.message); }
+  };
+};
+
+window.openCreateAccount = () => {
+  openModal(
+    "新增资金账户",
+    `<form id="accForm">
+      <div class="form-group"><label>账户名称</label><input type="text" name="name" placeholder="如：招商银行 / 支付宝 / 东方财富" required /></div>
+      <div class="form-row">
+        <div class="form-group"><label>类型</label><select name="account_type"><option value="cash_fixed">银行/现金/积存金</option><option value="fund">场外基金平台</option><option value="etf">场内 ETF 券商</option></select></div>
+        <div class="form-group"><label>初始现金余额 (¥)</label><input type="number" step="0.01" name="cash_balance" value="0" /></div>
+      </div>
+      <div class="form-group"><label>备注</label><input type="text" name="note" /></div>
+      <button type="submit" class="btn btn-full">保存账户</button>
+    </form>`
+  );
+  document.getElementById("accForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api("/api/accounts", { method: "POST", body: JSON.stringify({ name: fd.get("name"), account_type: fd.get("account_type"), cash_balance: Number(fd.get("cash_balance") || 0), note: fd.get("note") || "" }) });
+      closeModal(); toast("账户已创建"); await refreshAll();
+    } catch (err) { toast(err.message); }
+  };
+};
+
+window.openEditAccount = (id) => {
+  const a = state.accounts.find((x) => x.id === id);
+  if (!a) return;
+  openModal(
+    `编辑账户 · ${a.name}`,
+    `<form id="editAccForm">
+      <div class="form-group"><label>账户名称</label><input type="text" name="name" value="${esc(a.name)}" required /></div>
+      <div class="form-group"><label>当前闲置现金余额 (¥)</label><input type="number" step="0.01" name="cash_balance" value="${a.cash_balance}" /></div>
+      <div class="form-group"><label>备注</label><input type="text" name="note" value="${esc(a.note)}" /></div>
+      <button type="submit" class="btn btn-full">保存更新</button>
+    </form>`
+  );
+  document.getElementById("editAccForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api(`/api/accounts/${id}`, { method: "PUT", body: JSON.stringify({ name: fd.get("name"), account_type: a.account_type, cash_balance: Number(fd.get("cash_balance") || 0), note: fd.get("note") || "" }) });
+    closeModal(); toast("账户已更新"); await refreshAll();
+  };
+};
+
+window.openCreateHolding = () => {
+  const accOpts = state.accounts.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+  const catOpts = CATEGORIES.map((c) => `<option value="${c.key}">${c.label}</option>`).join("");
+  const secData = (state.dashboard.settings.preset_sectors || []).map((s) => `<option value="${esc(s)}">`).join("");
+  openModal(
+    "新增基金/固收/积存金",
+    `<form id="holdForm">
+      <div class="form-group">
+        <label>代码（6 位基金/ETF 代码，或自定义如 GOLD_ACC）</label>
+        <div class="inline-input-btn">
+          <input type="text" id="hCode" name="code" placeholder="如 510300 / 000171 / GOLD_ACC" required />
+          <button type="button" class="btn btn-sm btn-ghost" onclick="lookupIntoModal()">自动查价</button>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>名称</label><input type="text" id="hName" name="name" required /></div>
+        <div class="form-group"><label>现价/净值</label><input type="number" step="0.0001" id="hPrice" name="current_price" value="1" /></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>四大类</label><select name="category">${catOpts}</select></div>
+        <div class="form-group"><label>细分板块</label><input type="text" name="sector" list="secList" value="宽基大盘" /><datalist id="secList">${secData}</datalist></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>行情源</label><select id="hMarket" name="market"><option value="cn_fund">场外基金</option><option value="cn_etf">场内 ETF</option><option value="manual">手动/积存金</option></select></div>
+        <div class="form-group"><label>单位</label><select name="unit_label"><option value="份">份</option><option value="克">克（积存金）</option></select></div>
+      </div>
+      <div class="form-group"><label>所属账户</label><select name="account_id">${accOpts}</select></div>
+      <div class="form-group"><label>建仓核心逻辑</label><textarea name="thesis" rows="2"></textarea></div>
+      <button type="submit" class="btn btn-full">加入仓库</button>
+    </form>`
+  );
+  document.getElementById("holdForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api("/api/holdings", {
+        method: "POST",
+        body: JSON.stringify({
+          code: fd.get("code"), name: fd.get("name"), category: fd.get("category"), sector: fd.get("sector") || "其他主题",
+          market: fd.get("market"), unit_label: fd.get("unit_label"), account_id: Number(fd.get("account_id")),
+          current_price: Number(fd.get("current_price") || 0), thesis: fd.get("thesis") || "",
+        }),
+      });
+      closeModal(); toast("标的已加入仓库"); await refreshAll();
+    } catch (err) { toast(err.message); }
+  };
+};
+
+window.lookupIntoModal = async () => {
+  const code = document.getElementById("hCode").value.trim();
+  if (!code) return toast("请输入 6 位代码");
+  try {
+    const q = await api(`/api/market/lookup?code=${encodeURIComponent(code)}&market=auto`);
+    document.getElementById("hName").value = q.name || code;
+    document.getElementById("hPrice").value = q.current_price;
+    if (q.detected_market) document.getElementById("hMarket").value = q.detected_market;
+    toast(`已获取：${q.name} (${q.current_price})`);
+  } catch (err) { toast(err.message); }
+};
+
+window.openEditHolding = (id) => {
+  const h = state.holdings.find((x) => x.id === id);
+  if (!h) return;
+  const catOpts = CATEGORIES.map((c) => `<option value="${c.key}" ${c.key === h.category ? "selected" : ""}>${c.label}</option>`).join("");
+  openModal(
+    `编辑持仓 · ${h.name}`,
+    `<form id="editHoldForm">
+      <div class="form-row">
+        <div class="form-group"><label>持有份额(${esc(h.unit_label)})</label><input type="number" step="0.0001" name="shares" value="${h.shares}" /></div>
+        <div class="form-group"><label>成本均价</label><input type="number" step="0.0001" name="avg_cost" value="${h.avg_cost}" /></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>最新价/净值</label><input type="number" step="0.0001" name="current_price" value="${h.current_price}" /></div>
+        <div class="form-group"><label>细分板块</label><input type="text" name="sector" value="${esc(h.sector)}" /></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>大类</label><select name="category">${catOpts}</select></div>
+        <div class="form-group"><label>名称</label><input type="text" name="name" value="${esc(h.name)}" required /></div>
+      </div>
+      <div class="form-group"><label>建仓核心逻辑</label><textarea name="thesis" rows="2">${esc(h.thesis)}</textarea></div>
+      <div class="form-row">
+        <div class="form-group"><label>止盈线 (%)</label><input type="number" name="stop_profit_pct" value="${h.stop_profit_pct ?? ""}" /></div>
+        <div class="form-group"><label>回撤警报线 (%)</label><input type="number" name="stop_loss_pct" value="${h.stop_loss_pct ?? ""}" /></div>
+      </div>
+      <div class="form-row">
+        <button type="submit" class="btn">保存修改</button>
+        <button type="button" class="btn btn-danger-soft" onclick="deleteHoldingItem(${h.id})">删除该标的</button>
+      </div>
+    </form>`
+  );
+  document.getElementById("editHoldForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api(`/api/holdings/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        name: fd.get("name"), shares: Number(fd.get("shares")), avg_cost: Number(fd.get("avg_cost")),
+        current_price: Number(fd.get("current_price")), category: fd.get("category"), sector: fd.get("sector"),
+        thesis: fd.get("thesis") || "",
+        stop_profit_pct: fd.get("stop_profit_pct") !== "" ? Number(fd.get("stop_profit_pct")) : null,
+        stop_loss_pct: fd.get("stop_loss_pct") !== "" ? Number(fd.get("stop_loss_pct")) : null,
+      }),
+    });
+    closeModal(); toast("持仓已更新"); await refreshAll();
+  };
+};
+
+window.deleteHoldingItem = async (id) => {
+  if (!confirm("确定从仓库删除这只持仓标的吗？")) return;
+  await api(`/api/holdings/${id}`, { method: "DELETE" });
+  closeModal(); toast("已删除持仓"); await refreshAll();
+};
+
+// ---------- TAB 3: Record & AI Draft Box ----------
+function renderRecord() {
+  const subBar = `<div class="seg-tabs">
+    <button class="seg-btn ${state.recordSub === "manual" ? "active" : ""}" onclick="setRecordSub('manual')">记一笔与流水</button>
+    <button class="seg-btn ${state.recordSub === "drafts" ? "active" : ""}" onclick="setRecordSub('drafts')">小豆草稿箱 (${state.drafts.length})</button>
+  </div>`;
+
+  if (state.recordSub === "drafts") {
+    const draftCards = state.drafts.length
+      ? state.drafts
+          .map(
+            (d) => `<div class="list-item">
+              <div class="list-top">
+                <div>
+                  <span class="pill pill-primary">${esc(d.source)}</span>
+                  <span class="pill" style="margin-left:4px;">${ACTION_LABELS[d.action] || d.action}</span>
+                  <div style="font-weight:700; margin-top:5px;">${esc(d.holding_name || d.account_name)} <span class="muted num">${esc(d.holding_code)}</span></div>
+                </div>
+                <div style="text-align:right;">
+                  <div class="num" style="font-weight:800; font-size:15px;">${fmtMoney(d.amount)}</div>
+                  <div class="muted">${d.trade_date}</div>
+                </div>
+              </div>
+              <div class="muted" style="margin-top:6px;">账户 ${esc(d.account_name)} · #${esc(d.sector)} · 单价 ${d.price}</div>
+              ${d.reason ? `<div class="muted" style="margin-top:4px;">理由：${esc(d.reason)}</div>` : ""}
+              <div class="form-row" style="margin-top:12px;">
+                <button class="btn btn-sm btn-success" onclick="openApproveDraft(${d.id})">核对并入账</button>
+                <button class="btn btn-sm btn-ghost" onclick="rejectDraftItem(${d.id})">丢弃草稿</button>
+              </div>
+            </div>`
+          )
+          .join("")
+      : `<div class="muted" style="text-align:center; padding:28px 0;">草稿箱为空。把支付宝/天天基金截图发给小豆，解析后会推送到这里等你确认。</div>`;
+
+    document.getElementById("tab-record").innerHTML = `${subBar}<div class="card"><div class="card-header"><h3 class="card-title">小豆待核对草稿箱</h3></div>${draftCards}</div>`;
+    return;
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const accOpts = state.accounts.map((a) => `<option value="${a.id}">${esc(a.name)} (现金 ${fmtMoney(a.cash_balance)})</option>`).join("");
+  const holdOpts = [
+    `<option value="">-- 新建基金/积存金标的 --</option>`,
+    ...state.holdings.map((h) => `<option value="${h.id}">${esc(h.name)} (${esc(h.code)}) · 现价 ${h.current_price}</option>`),
+  ].join("");
+  const catOpts = CATEGORIES.map((c) => `<option value="${c.key}">${c.label}</option>`).join("");
+  const emoChips = EMOTIONS.map(
+    (e, i) => `<button type="button" class="chip ${i === 0 ? "active" : ""}" data-emo="${e.key}" onclick="pickEmotion(this)">${e.label}</button>`
+  ).join("");
+
+  const txList = state.transactions.length
+    ? state.transactions
+        .slice(0, 20)
+        .map((t) => {
+          const emo = EMOTIONS.find((x) => x.key === t.emotion)?.label || t.emotion;
+          const target = t.holding_name ? `${t.holding_name} (${t.holding_code})` : t.account_name;
+          return `<div class="list-item clickable" onclick="openEditTxModal(${t.id})">
+            <div class="list-top">
+              <div><span class="pill">${ACTION_LABELS[t.action] || t.action}</span> <b style="margin-left:5px;">${esc(target)}</b></div>
+              <div class="num" style="font-weight:700;">${fmtMoney(t.amount, true)}</div>
+            </div>
+            <div class="muted" style="margin-top:6px; display:flex; justify-content:space-between;">
+              <span>${t.trade_date} · ${emo}</span>
+              ${t.realized_pnl ? `<span class="num ${colorClass(t.realized_pnl)}">实现 ${fmtSigned(t.realized_pnl)}</span>` : "<span>点击编辑/复盘</span>"}
+            </div>
+            ${t.reason ? `<div class="muted" style="margin-top:4px;">理由：${esc(t.reason)}</div>` : ""}
+            ${t.lesson ? `<div style="margin-top:4px; font-size:12px; color:var(--primary-text);">复盘：${esc(t.lesson)}</div>` : ""}
+          </div>`;
+        })
+        .join("")
+    : `<div class="muted" style="text-align:center; padding:18px 0;">暂无交易流水</div>`;
+
+  document.getElementById("tab-record").innerHTML = `
+    ${subBar}
+    <div class="card">
+      <div class="card-header"><h3 class="card-title">记录一笔投资操作</h3></div>
+      <form id="txForm">
+        <div class="seg-tabs" id="actionTabs">
+          <button type="button" class="seg-btn active" data-act="buy" onclick="pickAction('buy')">买入定投</button>
+          <button type="button" class="seg-btn" data-act="sell" onclick="pickAction('sell')">卖出减仓</button>
+          <button type="button" class="seg-btn" data-act="deposit" onclick="pickAction('deposit')">转入本金</button>
+          <button type="button" class="seg-btn" data-act="dividend" onclick="pickAction('dividend')">分红利息</button>
+        </div>
+        <input type="hidden" name="action" id="txAction" value="buy" />
+        <input type="hidden" name="emotion" id="txEmotion" value="calm" />
+
+        <div class="form-row">
+          <div class="form-group"><label>日期</label><input type="date" name="trade_date" value="${today}" required /></div>
+          <div class="form-group"><label>资金账户</label><select name="account_id">${accOpts}</select></div>
+        </div>
+
+        <div id="holdingSection">
+          <div class="form-group"><label>选择已有基金/黄金</label><select name="holding_id" id="txHoldingId" onchange="toggleInlineHolding()">${holdOpts}</select></div>
+          <div id="inlineNewHolding" style="background:var(--surface-subtle); padding:12px; border-radius:12px; border:1px dashed var(--border-strong); margin-bottom:12px;">
+            <div class="form-group">
+              <label>新标的代码</label>
+              <div class="inline-input-btn">
+                <input type="text" id="newHCode" name="holding_code" placeholder="6 位基金/ETF 代码 或 GOLD_ACC" />
+                <button type="button" class="btn btn-sm btn-ghost" onclick="lookupInlineRecord()">查价</button>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-group"><label>名称</label><input type="text" id="newHName" name="holding_name" /></div>
+              <div class="form-group"><label>细分板块</label><input type="text" name="holding_sector" value="宽基大盘" /></div>
+            </div>
+            <div class="form-row">
+              <div class="form-group"><label>四大类</label><select name="holding_category">${catOpts}</select></div>
+              <div class="form-group"><label>行情源</label><select id="newHMarket" name="holding_market"><option value="cn_fund">场外基金</option><option value="cn_etf">场内 ETF</option><option value="manual">手动/积存金</option></select></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group"><label>总金额 (¥)</label><input type="number" step="0.01" id="txAmount" name="amount" placeholder="如 1000" required /></div>
+          <div class="form-group" id="priceWrap"><label>成交单价</label><input type="number" step="0.0001" id="txPrice" name="price" placeholder="自动算份额" /></div>
+        </div>
+
+        <div class="form-row" id="extraBuyRow">
+          <div class="form-group"><label>手续费 (¥)</label><input type="number" step="0.01" name="fee" value="0" /></div>
+          <div class="form-group"><label>资金来源</label><select name="as_new_principal"><option value="1">新投入资金（计入新增本金）</option><option value="0">从账户闲置现金扣款</option></select></div>
+        </div>
+
+        <div class="form-group"><label>本次心态标签</label><div class="chip-group">${emoChips}</div></div>
+        <div class="form-group"><label>操作理由</label><textarea name="reason" rows="2" placeholder="记录为什么做这笔操作，方便 3 个月后复盘"></textarea></div>
+        <button type="submit" class="btn btn-full">确认入账</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <div class="card-header"><h3 class="card-title">最近流水</h3><span class="muted">共 ${state.transactions.length} 笔</span></div>
+      ${txList}
+    </div>
+  `;
+  toggleInlineHolding();
+  document.getElementById("txForm").onsubmit = submitTransaction;
+}
+
+window.setRecordSub = (sub) => { state.recordSub = sub; renderRecord(); };
+window.pickAction = (act) => {
+  document.getElementById("txAction").value = act;
+  document.querySelectorAll("#actionTabs .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.act === act));
+  const needsH = act === "buy" || act === "sell";
+  document.getElementById("holdingSection").classList.toggle("hidden", !needsH);
+  document.getElementById("priceWrap").classList.toggle("hidden", !needsH);
+  document.getElementById("extraBuyRow").classList.toggle("hidden", act !== "buy");
+  toggleInlineHolding();
+};
+window.toggleInlineHolding = () => {
+  const act = document.getElementById("txAction")?.value;
+  const sel = document.getElementById("txHoldingId");
+  const box = document.getElementById("inlineNewHolding");
+  if (!sel || !box) return;
+  box.classList.toggle("hidden", !(act === "buy" && !sel.value));
+  if (sel.value) {
+    const h = state.holdings.find((x) => String(x.id) === String(sel.value));
+    if (h && h.current_price > 0) document.getElementById("txPrice").value = h.current_price;
+  }
+};
+window.pickEmotion = (btn) => {
+  document.getElementById("txEmotion").value = btn.dataset.emo;
+  btn.parentElement.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === btn));
+};
+window.lookupInlineRecord = async () => {
+  const code = document.getElementById("newHCode").value.trim();
+  if (!code) return toast("请输入 6 位代码");
+  try {
+    const q = await api(`/api/market/lookup?code=${encodeURIComponent(code)}&market=auto`);
+    document.getElementById("newHName").value = q.name || code;
+    document.getElementById("txPrice").value = q.current_price;
+    if (q.detected_market) document.getElementById("newHMarket").value = q.detected_market;
+    toast(`查询成功：${q.name} (${q.current_price})`);
+  } catch (err) { toast(err.message); }
+};
+
+async function submitTransaction(e) {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const hid = fd.get("holding_id");
+  try {
+    await api("/api/transactions", {
+      method: "POST",
+      body: JSON.stringify({
+        trade_date: fd.get("trade_date"), account_id: Number(fd.get("account_id")), action: fd.get("action"),
+        amount: Number(fd.get("amount")), holding_id: hid ? Number(hid) : null,
+        holding_code: fd.get("holding_code") || null, holding_name: fd.get("holding_name") || null,
+        holding_category: fd.get("holding_category") || "broad_index", holding_sector: fd.get("holding_sector") || "宽基大盘",
+        holding_market: fd.get("holding_market") || "cn_fund", price: Number(fd.get("price") || 0),
+        fee: Number(fd.get("fee") || 0), as_new_principal: fd.get("as_new_principal") === "1",
+        reason: fd.get("reason") || "", emotion: fd.get("emotion") || "calm",
+      }),
+    });
+    toast("已入账");
+    await refreshAll();
+  } catch (err) { toast(err.message); }
+}
+
+window.openApproveDraft = (id) => {
+  const d = state.drafts.find((x) => x.id === id);
+  if (!d) return;
+  openModal(
+    `核对草稿 · ${d.holding_name || d.account_name}`,
+    `<form id="approveDraftForm">
+      <div class="form-row">
+        <div class="form-group"><label>日期</label><input type="date" name="trade_date" value="${d.trade_date}" required /></div>
+        <div class="form-group"><label>账户名</label><input type="text" name="account_name" value="${esc(d.account_name)}" required /></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>代码</label><input type="text" name="holding_code" value="${esc(d.holding_code)}" /></div>
+        <div class="form-group"><label>板块</label><input type="text" name="sector" value="${esc(d.sector)}" /></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>金额 (¥)</label><input type="number" step="0.01" name="amount" value="${d.amount}" required /></div>
+        <div class="form-group"><label>单价</label><input type="number" step="0.0001" name="price" value="${d.price}" required /></div>
+      </div>
+      <div class="form-group"><label>理由</label><input type="text" name="reason" value="${esc(d.reason)}" /></div>
+      <button type="submit" class="btn btn-success btn-full">确认无误 · 正式入账</button>
+    </form>`
+  );
+  document.getElementById("approveDraftForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api(`/api/drafts/${id}/approve`, {
+        method: "POST",
+        body: JSON.stringify({
+          trade_date: fd.get("trade_date"), account_name: fd.get("account_name"), holding_code: fd.get("holding_code"),
+          sector: fd.get("sector"), amount: Number(fd.get("amount")), price: Number(fd.get("price")), reason: fd.get("reason"),
+        }),
+      });
+      closeModal(); toast("草稿已入账"); await refreshAll();
+    } catch (err) { toast(err.message); }
+  };
+};
+
+window.rejectDraftItem = async (id) => {
+  await api(`/api/drafts/${id}/reject`, { method: "POST" });
+  toast("已丢弃草稿"); await refreshAll();
+};
+
+window.openEditTxModal = (txId) => {
+  const t = state.transactions.find((x) => x.id === txId);
+  if (!t) return;
+  openModal(
+    `编辑流水与复盘 · ${t.trade_date}`,
+    `<form id="editTxForm">
+      <div class="form-row">
+        <div class="form-group"><label>日期</label><input type="date" name="trade_date" value="${t.trade_date}" required /></div>
+        <div class="form-group"><label>金额 (¥)</label><input type="number" step="0.01" name="amount" value="${t.amount}" required /></div>
+      </div>
+      <div class="form-group"><label>操作理由</label><textarea name="reason" rows="2">${esc(t.reason)}</textarea></div>
+      <div class="form-group"><label>事后复盘感悟</label><textarea name="lesson" rows="3">${esc(t.lesson)}</textarea></div>
+      <div class="form-row">
+        <button type="submit" class="btn">保存修改</button>
+        <button type="button" class="btn btn-danger-soft" onclick="deleteTxItem(${t.id})">删除并回滚</button>
+      </div>
+    </form>`
+  );
+  document.getElementById("editTxForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api(`/api/transactions/${txId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ trade_date: fd.get("trade_date"), amount: Number(fd.get("amount")), reason: fd.get("reason"), lesson: fd.get("lesson") }),
+    });
+    closeModal(); toast("流水已更新"); await refreshAll();
+  };
+};
+
+window.deleteTxItem = async (txId) => {
+  if (!confirm("确定删除这笔流水并自动回滚份额/现金吗？")) return;
+  await api(`/api/transactions/${txId}?rollback=true`, { method: "DELETE" });
+  closeModal(); toast("已删除并回滚"); await refreshAll();
+};
+
+// ---------- TAB 4: Academy & Xiaodou AI ----------
+function renderAcademy() {
+  const ks = state.knowledge.stats;
+  const subBar = `<div class="seg-tabs">
+    <button class="seg-btn ${state.academySub === "lessons" ? "active" : ""}" onclick="setAcademySub('lessons')">技巧成长学院 (${ks.mastered}/${ks.total})</button>
+    <button class="seg-btn ${state.academySub === "ai_review" ? "active" : ""}" onclick="setAcademySub('ai_review')">小豆 AI 助手与复盘</button>
+  </div>`;
+
+  if (state.academySub === "lessons") {
+    const levels = ["ALL", "L1", "L2", "L3", "L4"];
+    const lvlChips = levels.map((l) => `<button class="chip ${state.lessonLevelFilter === l ? "active" : ""}" onclick="setLessonFilter('${l}')">${l === "ALL" ? "全部课程" : l}</button>`).join("");
+    const cards = state.knowledge.cards.filter((c) => state.lessonLevelFilter === "ALL" || c.level === state.lessonLevelFilter);
+    const listHtml = cards
+      .map(
+        (c) => `<div class="list-item clickable" onclick="openKnowledgeDetail(${c.id})">
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:6px;">
+            <span class="pill ${c.source === "xiaodou_ai" ? "pill-up" : "pill-primary"}">${c.source === "xiaodou_ai" ? "小豆新知 · " : ""}${esc(c.level)} ${esc(c.topic)}</span>
+            ${c.status === "mastered" ? `<span class="pill pill-down">已掌握</span>` : ""}
+          </div>
+          <div style="font-weight:700; font-size:14.5px;">${esc(c.title)}</div>
+          <div class="muted" style="margin-top:4px;">${esc(c.summary.slice(0, 68))}...</div>
+          ${c.user_note ? `<div style="margin-top:6px; font-size:12px; color:var(--primary-text);">我的笔记：${esc(c.user_note)}</div>` : ""}
+        </div>`
+      )
+      .join("");
+
+    document.getElementById("tab-academy").innerHTML = `
+      ${subBar}
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">${ICONS.book} 实战技巧成长路径</h3>
+          <button class="btn btn-xs btn-soft" onclick="copyNewSkillPrompt()">让小豆推新技巧</button>
+        </div>
+        <div style="display:flex; justify-content:space-between; font-size:12px;">
+          <span class="sec-text">已掌握 ${ks.mastered} / ${ks.total} 节（小豆定制 ${ks.ai_pushed} 节）</span>
+          <b class="num">${ks.progress_pct}%</b>
+        </div>
+        <div class="bar-track"><div class="bar-fill success" style="width:${ks.progress_pct}%"></div></div>
+        <div class="chip-group" style="margin:12px 0;">${lvlChips}</div>
+        ${listHtml}
+      </div>
+    `;
+    return;
+  }
+
+  const s = state.dashboard.summary;
+  const secRows = s.sector_exposure
+    .map(
+      (x) => `<div style="margin-bottom:10px;">
+        <div class="legend-row" style="margin-bottom:4px;">
+          <span><b>#${esc(x.sector)}</b> ${x.over_limit ? `<span class="pill pill-up">超单板块上限</span>` : ""}</span>
+          <span class="num">${fmtMoney(x.value, true)} · <b>${x.pct}%</b></span>
+        </div>
+        <div class="bar-track" style="margin:0; height:6px;"><div class="bar-fill ${x.over_limit ? "danger" : ""}" style="width:${Math.min(100, x.pct)}%"></div></div>
+      </div>`
+    )
+    .join("");
+
+  const emoHtml = s.emotion_stats.length
+    ? s.emotion_stats
+        .map(
+          (e) => `<div class="list-item">
+            <div class="list-top"><b>${esc(e.label)}</b><span class="pill">${e.count} 笔</span></div>
+            <div class="muted num" style="margin-top:5px; display:flex; justify-content:space-between;">
+              <span>买入累计 ${fmtMoney(e.buy_amount, true)}</span>
+              <span>已实现 <b class="${colorClass(e.realized_pnl)}">${fmtSigned(e.realized_pnl, "", true)}</b></span>
+            </div>
+          </div>`
+        )
+        .join("")
+    : `<div class="muted">暂无交易心态统计。</div>`;
+
+  const aiPreview = state.aiBundle
+    ? `<div style="margin-top:12px;">
+        <div class="muted" style="margin-bottom:8px;">已同步落盘至 <code>data/ai_portfolio_report.md</code></div>
+        <div class="form-row" style="margin-bottom:10px;">
+          <button class="btn btn-xs" onclick="copyAiPrompt()">复制指令 + 报告</button>
+          <button class="btn btn-xs btn-ghost" onclick="copyAiShortCmd()">仅复制读文件指令</button>
+        </div>
+        <div class="report-box">${esc(state.aiBundle.markdown)}</div>
+      </div>`
+    : "";
+
+  const logsHtml = state.logs.length
+    ? state.logs.map((l) => `<div class="list-item"><div class="list-top"><b>${esc(l.title)}</b><span class="muted">${l.log_date}</span></div><div class="sec-text" style="margin:6px 0;">${esc(l.content)}</div><div class="muted">${esc(l.stage)} ${l.tags ? "· #" + esc(l.tags) : ""}</div></div>`).join("")
+    : `<div class="muted">暂无复盘日记。</div>`;
+
+  document.getElementById("tab-academy").innerHTML = `
+    ${subBar}
+    <div class="card">
+      <div class="card-header">
+        <h3 class="card-title">${ICONS.spark} 小豆 AI 数据编辑与复盘中枢</h3>
+      </div>
+      <div class="sec-text" style="margin-bottom:12px;">把下面指令发给小豆一次，它就能按 <code>XIAODOU_GUIDE.md</code> 安全帮你改持仓、修错账、导入截图到草稿箱、调定投或做深度复盘（每次修改自动快照备份）。</div>
+      <div class="form-row">
+        <button class="btn btn-sm" onclick="copyXiaodouEditSkill()">复制小豆编辑授权指令</button>
+        <button class="btn btn-sm btn-soft" onclick="generateAiBundle()">导出最新仓库报告</button>
+      </div>
+      ${aiPreview}
+    </div>
+    <div class="card">
+      <div class="card-header"><h3 class="card-title">细分板块敞口透视</h3><span class="muted">单板块上限 ${s.single_sector_max_pct}%</span></div>
+      ${secRows || '<div class="muted">暂无持仓</div>'}
+    </div>
+    <div class="card">
+      <div class="card-header"><h3 class="card-title">交易心态行为体检</h3></div>
+      ${emoHtml}
+    </div>
+    <div class="card">
+      <div class="card-header"><h3 class="card-title">个人成长日记</h3><button class="btn btn-xs btn-ghost" onclick="openNewLog()">写日记</button></div>
+      ${logsHtml}
+    </div>
+  `;
+}
+
+window.setAcademySub = (sub) => { state.academySub = sub; renderAcademy(); };
+window.setLessonFilter = (lvl) => { state.lessonLevelFilter = lvl; renderAcademy(); };
+
+window.copyXiaodouEditSkill = async () => {
+  const txt =
+    "请你先完整阅读 `wealth_pilot/XIAODOU_GUIDE.md`。以后我让你帮我编辑理财仓库数据（包括校准持仓份额/成本/金价、导入支付宝或天天基金截图到草稿箱、修正或删除错账、修改定投计划、推送新理财技巧卡、导入板块研学卡、或做仓库深度体检），都严格使用 `.venv/bin/python scripts/xiaodou_cli.py` 执行，不要手写原始 SQL。现在请先运行 `inspect` 熟悉一下我当前的仓库结构。";
+  await navigator.clipboard.writeText(txt);
+  toast("已复制小豆全能编辑引导指令，直接发给小豆即可");
+};
+
+window.openKnowledgeDetail = (cardId) => {
+  const c = state.knowledge?.cards?.find((x) => x.id === cardId);
+  if (!c) return;
+  openModal(
+    `${c.level} · ${c.topic}`,
+    `<div>
+      <h4 style="margin:0 0 12px; font-size:16px; line-height:1.4;">${esc(c.title)}</h4>
+      <div class="list-item"><div style="font-weight:700; margin-bottom:5px;">核心原理（人话版）</div><div class="sec-text">${esc(c.summary)}</div></div>
+      ${c.actionable_tip ? `<div class="list-item" style="border-color:rgba(37,99,235,0.28);"><div style="font-weight:700; color:var(--primary-text); margin-bottom:5px;">实操技巧</div><div class="sec-text">${esc(c.actionable_tip)}</div></div>` : ""}
+      ${c.quiz_question ? `<div class="list-item" style="background:var(--gold-soft); border-color:var(--gold-border);"><div style="font-weight:700; color:var(--gold); margin-bottom:5px;">场景自测思考</div><div class="sec-text">${esc(c.quiz_question)}</div></div>` : ""}
+      <form id="kNoteForm">
+        <div class="form-group"><label>我的理解与自测笔记</label><textarea name="user_note" rows="3" placeholder="用自己的话记下核心要点...">${esc(c.user_note)}</textarea></div>
+        <div class="form-row">
+          <button type="submit" class="btn btn-success">保存并标记已掌握</button>
+          <button type="button" class="btn btn-ghost" onclick="saveKnowledgeOnly(${c.id})">仅保存笔记</button>
+        </div>
+      </form>
+    </div>`
+  );
+  document.getElementById("kNoteForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const note = new FormData(e.target).get("user_note");
+    await api(`/api/knowledge/${cardId}`, { method: "PATCH", body: JSON.stringify({ status: "mastered", user_note: note }) });
+    closeModal(); toast("已标记掌握"); await refreshAll();
+  };
+};
+
+window.saveKnowledgeOnly = async (cardId) => {
+  const note = document.querySelector("#kNoteForm textarea").value;
+  await api(`/api/knowledge/${cardId}`, { method: "PATCH", body: JSON.stringify({ status: "learning", user_note: note }) });
+  closeModal(); toast("笔记已保存"); await refreshAll();
+};
+
+window.copyNewSkillPrompt = async () => {
+  const p =
+    "请不要盲目给我推新基金代码，而是先读 `wealth_pilot/data/ai_portfolio_report.md` 结合我当前薄弱点，为我定制 1 张新的 3 分钟实战理财技巧卡，" +
+    "并使用 `.venv/bin/python scripts/xiaodou_cli.py knowledge add --json '...'` 直接推送到我的手机 App 技巧成长学院。";
+  await navigator.clipboard.writeText(p);
+  toast("已复制指令，发给小豆即可推送新技巧卡");
+};
+
+window.generateAiBundle = async () => {
+  toast("正在生成仓库体检报告...");
+  state.aiBundle = await api("/api/ai/export", { method: "POST" });
+  toast("报告已生成并落盘");
+  renderAcademy();
+};
+window.copyAiPrompt = async () => {
+  if (!state.aiBundle) return;
+  await navigator.clipboard.writeText(`${state.aiBundle.recommended_prompt}\n\n---\n${state.aiBundle.markdown}`);
+  toast("已复制完整指令与报告");
+};
+window.copyAiShortCmd = async () => {
+  if (!state.aiBundle) return;
+  await navigator.clipboard.writeText(state.aiBundle.recommended_prompt);
+  toast("已复制小豆读文件指令");
+};
+
+window.openNewLog = () => {
+  const today = new Date().toISOString().slice(0, 10);
+  const stageName = state.dashboard?.summary?.stage?.name || "启蒙试水期";
+  openModal(
+    "写一条成长复盘日记",
+    `<form id="logForm">
+      <div class="form-row">
+        <div class="form-group"><label>日期</label><input type="date" name="log_date" value="${today}" required /></div>
+        <div class="form-group"><label>阶段</label><input type="text" name="stage" value="${esc(stageName)}" /></div>
+      </div>
+      <div class="form-group"><label>标题</label><input type="text" name="title" required /></div>
+      <div class="form-group"><label>收获与反思</label><textarea name="content" rows="4" required></textarea></div>
+      <div class="form-group"><label>标签</label><input type="text" name="tags" placeholder="定投,板块,心态" /></div>
+      <button type="submit" class="btn btn-full">保存日记</button>
+    </form>`
+  );
+  document.getElementById("logForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api("/api/learning-logs", { method: "POST", body: JSON.stringify({ log_date: fd.get("log_date"), stage: fd.get("stage"), title: fd.get("title"), content: fd.get("content"), tags: fd.get("tags") || "" }) });
+    closeModal(); toast("日记已保存"); await refreshAll();
+  };
+};
+
+// ---------- TAB 5: Settings ----------
+function renderSettings() {
+  const st = state.dashboard.settings;
+  const allocInputs = state.allocations
+    .map(
+      (a) => `<div class="form-row" style="align-items:center; margin-bottom:8px;">
+        <div style="font-size:13px;"><i class="legend-dot" style="background:${a.color}"></i>${a.label}</div>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <input type="number" data-cat="${a.category}" data-field="target_pct" value="${a.target_pct}" style="padding:7px 9px;" />
+          <span class="muted">/</span>
+          <input type="number" data-cat="${a.category}" data-field="max_pct" value="${a.max_pct}" style="padding:7px 9px;" />
+        </div>
+      </div>`
+    )
+    .join("");
+
+  const dcaRows = state.dcaPlans.length
+    ? state.dcaPlans
+        .map(
+          (p) => `<div class="list-item" style="display:flex; justify-content:space-between; align-items:center;">
+            <div>
+              <b>${esc(p.holding_name)}</b> · <span class="num">${fmtMoney(p.amount)}</span>
+              <div class="muted">${p.frequency === "monthly" ? `每月 ${p.day_of_period} 日` : `每周 ${p.day_of_period}`} · 上次 ${p.last_executed_date || "未执行"}</div>
+            </div>
+            <button class="btn btn-xs btn-danger-soft" onclick="removeDca(${p.id})">删除</button>
+          </div>`
+        )
+        .join("")
+    : `<div class="muted" style="margin-bottom:8px;">还没有定投计划。</div>`;
+
+  const bkRows = state.backups.length
+    ? state.backups
+        .slice(0, 6)
+        .map(
+          (b) => `<div class="list-item" style="display:flex; justify-content:space-between; align-items:center; padding:10px 12px;">
+            <div>
+              <div style="font-size:12px; font-weight:600;">${esc(b.backup_file)}</div>
+              <div class="muted">${b.modified_at} · ${b.size_kb} KB</div>
+            </div>
+            <button class="btn btn-xs btn-ghost" onclick="restoreBackup('${esc(b.backup_file)}')">恢复</button>
+          </div>`
+        )
+        .join("")
+    : `<div class="muted">暂无快照备份（小豆每次修改数据前会自动生成）。</div>`;
+
+  document.getElementById("tab-settings").innerHTML = `
+    <div class="card">
+      <div class="card-header"><h3 class="card-title">服务器 HTTPS 地址</h3></div>
+      <div class="inline-input-btn">
+        <input type="text" id="settingsServerUrl" value="${esc(state.serverUrl)}" placeholder="网页同源留空；APK 填 https://wealth.域名" />
+        <button class="btn btn-sm" onclick="saveServerUrl()">保存</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header"><h3 class="card-title">定投计划管理</h3><button class="btn btn-xs btn-soft" onclick="openCreateDca()">新建定投</button></div>
+      ${dcaRows}
+    </div>
+
+    <div class="card">
+      <div class="card-header"><h3 class="card-title">渐进投入与风控护栏</h3></div>
+      <form id="settingsForm">
+        <div class="form-row">
+          <div class="form-group"><label>每月计划投入预算 (¥)</label><input type="number" name="monthly_budget" value="${st.monthly_budget}" /></div>
+          <div class="form-group"><label>权益基金总上限 (%)</label><input type="number" name="risk_max_equity_pct" value="${st.risk_max_equity_pct}" /></div>
+        </div>
+        <div class="form-group"><label>单一细分板块上限 (%)</label><input type="number" name="single_sector_max_pct" value="${st.single_sector_max_pct}" /></div>
+        <div class="form-group"><label>我的投资原则</label><textarea name="investor_goal" rows="2">${esc(st.investor_goal)}</textarea></div>
+        <button type="submit" class="btn btn-full">保存纪律参数</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <div class="card-header"><h3 class="card-title">四大类目标配比 (目标% / 上限%)</h3></div>
+      <div id="allocEditor">${allocInputs}</div>
+      <button class="btn btn-full btn-ghost" style="margin-top:8px;" onclick="saveAllocations()">保存目标配比</button>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h3 class="card-title">${ICONS.database} 数据快照备份与一键回滚</h3>
+        <button class="btn btn-xs btn-soft" onclick="manualBackup()">立即备份</button>
+      </div>
+      <div class="muted" style="margin-bottom:10px;">小豆 AI 帮你改错数据时，可在此一键回滚到修改前快照。</div>
+      ${bkRows}
+    </div>
+
+    <div class="card">
+      <div class="card-header"><h3 class="card-title">安全与小豆 API 密钥</h3></div>
+      <div class="form-group">
+        <label>小豆自动化 API Key（Header: X-API-Key）</label>
+        <div class="inline-input-btn">
+          <input type="text" readonly value="${esc(st.api_key)}" id="apiKeyInput" />
+          <button type="button" class="btn btn-sm btn-ghost" onclick="copyApiKey()">复制</button>
+        </div>
+      </div>
+      <form id="pwdForm" class="divider-top">
+        <div class="form-row">
+          <div class="form-group"><label>原密码</label><input type="password" name="old_password" required /></div>
+          <div class="form-group"><label>新密码 (≥4位)</label><input type="password" name="new_password" minlength="4" required /></div>
+        </div>
+        <button type="submit" class="btn btn-full btn-ghost">修改登录密码</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <div class="card-header"><h3 class="card-title">演示数据与退出</h3></div>
+      <div class="form-row">
+        <button class="btn btn-ghost" onclick="loadDemo()">加载演示仓库</button>
+        <button class="btn btn-danger-soft" onclick="clearDemo()">清空仓库数据</button>
+      </div>
+      <button class="btn btn-full btn-ghost" style="margin-top:10px;" onclick="logout()">锁定退出</button>
+    </div>
+  `;
+
+  document.getElementById("settingsForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        monthly_budget: Number(fd.get("monthly_budget")),
+        risk_max_equity_pct: Number(fd.get("risk_max_equity_pct")),
+        single_sector_max_pct: Number(fd.get("single_sector_max_pct")),
+        investor_goal: fd.get("investor_goal"),
+      }),
+    });
+    state.rebalanceSim = null; toast("纪律参数已更新"); await refreshAll();
+  };
+
+  document.getElementById("pwdForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api("/api/auth/change-password", { method: "POST", body: JSON.stringify({ old_password: fd.get("old_password"), new_password: fd.get("new_password") }) });
+      e.target.reset(); toast("密码已修改"); await refreshAll();
+    } catch (err) { toast(err.message); }
+  };
+}
+
+window.saveServerUrl = () => {
+  const val = document.getElementById("settingsServerUrl").value.trim().replace(/\/+$/, "");
+  state.serverUrl = val;
+  localStorage.setItem("wp_server_url", val);
+  toast("服务器地址已保存");
+};
+window.manualBackup = async () => {
+  await api("/api/backups?tag=manual", { method: "POST" });
+  toast("快照备份已创建"); await refreshAll();
+};
+window.restoreBackup = async (file) => {
+  if (!confirm(`确定恢复到备份 ${file} 吗？（恢复前会自动再留一份当前快照）`)) return;
+  await api(`/api/backups/${encodeURIComponent(file)}/restore`, { method: "POST" });
+  toast("已恢复到所选备份"); await refreshAll();
+};
+window.openCreateDca = () => {
+  if (!state.holdings.length) return toast("请先添加至少一只基金标的");
+  const hOpts = state.holdings.map((h) => `<option value="${h.id}">${esc(h.name)} (${esc(h.code)})</option>`).join("");
+  const aOpts = state.accounts.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+  openModal(
+    "新建定投计划",
+    `<form id="dcaCreateForm">
+      <div class="form-group"><label>定投基金</label><select name="holding_id">${hOpts}</select></div>
+      <div class="form-group"><label>归属账户</label><select name="account_id">${aOpts}</select></div>
+      <div class="form-row">
+        <div class="form-group"><label>周期</label><select name="frequency"><option value="monthly">每月定投</option><option value="weekly">每周定投</option></select></div>
+        <div class="form-group"><label>执行日</label><input type="number" name="day_of_period" value="10" min="1" max="28" required /></div>
+      </div>
+      <div class="form-group"><label>每期金额 (¥)</label><input type="number" step="10" name="amount" value="500" required /></div>
+      <div class="form-group"><label>备注</label><input type="text" name="note" /></div>
+      <button type="submit" class="btn btn-full">创建定投计划</button>
+    </form>`
+  );
+  document.getElementById("dcaCreateForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api("/api/dca-plans", { method: "POST", body: JSON.stringify({ holding_id: Number(fd.get("holding_id")), account_id: Number(fd.get("account_id")), frequency: fd.get("frequency"), day_of_period: Number(fd.get("day_of_period")), amount: Number(fd.get("amount")), note: fd.get("note") || "" }) });
+    closeModal(); toast("定投计划已创建"); await refreshAll();
+  };
+};
+window.removeDca = async (id) => { await api(`/api/dca-plans/${id}`, { method: "DELETE" }); toast("定投计划已删除"); await refreshAll(); };
+window.saveAllocations = async () => {
+  const map = {};
+  document.querySelectorAll("#allocEditor input").forEach((inp) => {
+    const cat = inp.dataset.cat;
+    map[cat] = map[cat] || { category: cat, target_pct: 0, max_pct: 100 };
+    map[cat][inp.dataset.field] = Number(inp.value || 0);
+  });
+  await api("/api/allocations", { method: "PUT", body: JSON.stringify({ items: Object.values(map) }) });
+  state.rebalanceSim = null; toast("目标配比已保存"); await refreshAll();
+};
+window.copyApiKey = async () => { await navigator.clipboard.writeText(document.getElementById("apiKeyInput").value); toast("API Key 已复制"); };
+window.loadDemo = async () => { await api("/api/demo/load", { method: "POST" }); state.rebalanceSim = null; toast("已加载演示成长仓库"); await refreshAll(); switchTab("overview"); };
+window.clearDemo = async () => {
+  if (!confirm("确定清空仓库数据吗？（内置 16 节技巧库会保留）")) return;
+  await api("/api/demo/clear", { method: "POST" });
+  state.aiBundle = null; state.rebalanceSim = null; toast("仓库已清空"); await refreshAll();
+};
+window.logout = () => { state.token = ""; localStorage.removeItem("wp_token"); showLock(); };
+
+// ---------- Bootstrap ----------
+document.getElementById("btnThemeToggle").onclick = () => {
+  state.theme = state.theme === "dark" ? "light" : "dark";
+  localStorage.setItem("wp_theme", state.theme);
+  applyTheme();
+};
+
+document.getElementById("btnTestConn").onclick = async () => {
+  const url = document.getElementById("loginServerUrl").value.trim().replace(/\/+$/, "");
+  try {
+    const r = await fetch(`${url}/api/health`);
+    const d = await r.json();
+    toast(d.status === "ok" ? `连接成功 · WealthPilot v${d.version}` : "连接异常");
+  } catch (_) { toast("无法连接服务器，请检查 HTTPS 地址与穿透状态"); }
+};
+
+document.getElementById("loginForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const url = document.getElementById("loginServerUrl").value.trim().replace(/\/+$/, "");
+  state.serverUrl = url;
+  localStorage.setItem("wp_server_url", url);
+  const pwd = document.getElementById("loginPassword").value;
+  try {
+    const res = await api("/api/auth/login", { method: "POST", body: JSON.stringify({ password: pwd }) });
+    state.token = res.token;
+    localStorage.setItem("wp_token", res.token);
+    document.getElementById("loginPassword").value = "";
+    showApp();
+    await refreshAll();
+  } catch (err) { toast(err.message); }
+};
+
+document.querySelectorAll(".nav-btn").forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
+document.getElementById("modalClose").onclick = closeModal;
+document.getElementById("modalBackdrop").onclick = (e) => { if (e.target.id === "modalBackdrop") closeModal(); };
+
+document.getElementById("btnSyncMarket").onclick = async () => {
+  const btn = document.getElementById("btnSyncMarket");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/market/sync", { method: "POST" });
+    toast(`行情已更新：持仓 ${res.sync.updated_count} 只，观察池 ${res.sync.watchlist_updated} 只`);
+    await refreshAll();
+  } catch (err) { toast(err.message); }
+  finally { btn.disabled = false; }
+};
+
+if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
+  navigator.serviceWorker.register("./sw.js").catch(() => {});
+}
+
+applyTheme();
+(async function init() {
+  document.getElementById("loginServerUrl").value = state.serverUrl;
+  if (!state.token) { showLock(); return; }
+  showApp();
+  try { await refreshAll(); }
+  catch (_) { showLock(); }
+})();

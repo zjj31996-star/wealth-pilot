@@ -1,0 +1,901 @@
+import hashlib
+import hmac
+import time
+from datetime import date
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Union
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .analytics import (
+    compute_portfolio_summary,
+    export_ai_analysis_bundle,
+    record_today_snapshot,
+    simulate_incremental_rebalance,
+)
+from .db import (
+    approve_draft,
+    clear_all_portfolio_data,
+    create_account,
+    create_db_backup,
+    create_dca_plan,
+    create_draft,
+    create_knowledge_card,
+    create_learning_log,
+    create_or_get_holding,
+    create_watchlist_item,
+    delete_account,
+    delete_dca_plan,
+    delete_holding,
+    delete_knowledge_card,
+    delete_transaction,
+    delete_watchlist_item,
+    edit_transaction,
+    execute_dca_plan,
+    get_all_settings_public,
+    get_setting,
+    init_db,
+    list_accounts,
+    list_allocation_targets,
+    list_db_backups,
+    list_dca_plans,
+    list_drafts,
+    list_holdings,
+    list_knowledge_cards,
+    list_learning_logs,
+    list_transactions,
+    list_watchlist,
+    load_demo_data,
+    record_transaction,
+    reject_draft,
+    restore_db_backup,
+    save_allocation_targets,
+    set_setting,
+    toggle_dca_plan,
+    update_account,
+    update_dca_plan,
+    update_draft,
+    update_holding_meta,
+    update_knowledge_card,
+    update_password,
+    update_transaction_lesson,
+    update_watchlist_item,
+    verify_password,
+)
+from .market import fetch_1y_risk_stats, lookup_quote, sync_all_prices
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+FRONTEND_DIR = BASE_DIR / "frontend"
+
+app = FastAPI(title="WealthPilot 个人理财成长仓库", version="1.3.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    init_db()
+
+
+# ---------- Auth ----------
+def _sign_token(expires_at: int) -> str:
+    secret = get_setting("session_secret", "fallback-secret").encode("utf-8")
+    payload = str(expires_at)
+    sig = hmac.new(secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def _verify_token(token: str) -> bool:
+    try:
+        payload, _ = token.split(".", 1)
+        expires_at = int(payload)
+    except ValueError:
+        return False
+    if expires_at < int(time.time()):
+        return False
+    return hmac.compare_digest(_sign_token(expires_at), token)
+
+
+def require_auth(
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+) -> None:
+    if x_api_key:
+        stored = get_setting("api_key", "")
+        if stored and hmac.compare_digest(x_api_key, stored):
+            return
+    if authorization and authorization.startswith("Bearer "):
+        if _verify_token(authorization[7:].strip()):
+            return
+    raise HTTPException(status_code=401, detail="请先登录解锁您的个人理财仓库")
+
+
+# ---------- Schemas ----------
+class LoginReq(BaseModel):
+    password: str
+
+
+class PasswordChangeReq(BaseModel):
+    old_password: str
+    new_password: str = Field(min_length=4)
+
+
+class SettingsUpdateReq(BaseModel):
+    monthly_budget: Optional[float] = None
+    risk_max_equity_pct: Optional[float] = None
+    single_sector_max_pct: Optional[float] = None
+    investor_goal: Optional[str] = None
+
+
+class AccountReq(BaseModel):
+    name: str = Field(min_length=1)
+    account_type: str = "cash_fixed"
+    cash_balance: float = 0.0
+    note: str = ""
+
+
+class HoldingReq(BaseModel):
+    code: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    category: str = "broad_index"
+    sector: str = "宽基大盘"
+    market: str = "cn_fund"
+    unit_label: str = "份"
+    account_id: int
+    current_price: float = 0.0
+    thesis: str = ""
+    stop_profit_pct: Optional[float] = None
+    stop_loss_pct: Optional[float] = None
+
+
+class HoldingPatchReq(BaseModel):
+    name: Optional[str] = None
+    category: Optional[str] = None
+    sector: Optional[str] = None
+    market: Optional[str] = None
+    unit_label: Optional[str] = None
+    shares: Optional[float] = None
+    avg_cost: Optional[float] = None
+    current_price: Optional[float] = None
+    thesis: Optional[str] = None
+    stop_profit_pct: Optional[float] = None
+    stop_loss_pct: Optional[float] = None
+
+
+class TransactionPatchReq(BaseModel):
+    trade_date: Optional[str] = None
+    amount: Optional[float] = None
+    shares: Optional[float] = None
+    price: Optional[float] = None
+    fee: Optional[float] = None
+    as_new_principal: Optional[bool] = None
+    reason: Optional[str] = None
+    emotion: Optional[str] = None
+    lesson: Optional[str] = None
+
+
+class DcaPatchReq(BaseModel):
+    frequency: Optional[str] = None
+    day_of_period: Optional[int] = None
+    amount: Optional[float] = None
+    active: Optional[bool] = None
+    note: Optional[str] = None
+
+
+class TransactionReq(BaseModel):
+    trade_date: str = Field(default_factory=lambda: date.today().isoformat())
+    account_id: int
+    action: str
+    amount: float
+    holding_id: Optional[int] = None
+    holding_code: Optional[str] = None
+    holding_name: Optional[str] = None
+    holding_category: str = "broad_index"
+    holding_sector: str = "宽基大盘"
+    holding_market: str = "cn_fund"
+    holding_unit_label: str = "份"
+    holding_thesis: str = ""
+    shares: float = 0.0
+    price: float = 0.0
+    fee: float = 0.0
+    as_new_principal: bool = True
+    reason: str = ""
+    emotion: str = "calm"
+    lesson: str = ""
+
+
+class LessonPatchReq(BaseModel):
+    lesson: str = ""
+    reason: Optional[str] = None
+    emotion: Optional[str] = None
+
+
+class DcaPlanReq(BaseModel):
+    holding_id: int
+    account_id: int
+    frequency: str = "monthly"
+    day_of_period: int = 10
+    amount: float = 500.0
+    note: str = ""
+
+
+class DcaExecuteReq(BaseModel):
+    amount: Optional[float] = None
+    price: Optional[float] = None
+    as_new_principal: bool = True
+
+
+class WatchlistCreateReq(BaseModel):
+    sector: str = Field(min_length=1)
+    code: str = ""
+    name: str = Field(min_length=1)
+    category: str = "sector_theme"
+    market: str = "cn_fund"
+    cycle_type: str = "成长景气"
+    plain_intro: str = ""
+    key_indicators: str = ""
+    main_risks: str = ""
+    suggested_max_pct: float = 10.0
+    current_price: float = 0.0
+    target_entry_price: Optional[float] = None
+    planned_budget: float = 2000.0
+
+
+class WatchlistPatchReq(BaseModel):
+    sector: Optional[str] = None
+    code: Optional[str] = None
+    name: Optional[str] = None
+    category: Optional[str] = None
+    market: Optional[str] = None
+    cycle_type: Optional[str] = None
+    plain_intro: Optional[str] = None
+    key_indicators: Optional[str] = None
+    main_risks: Optional[str] = None
+    suggested_max_pct: Optional[float] = None
+    current_price: Optional[float] = None
+    target_entry_price: Optional[float] = None
+    planned_budget: Optional[float] = None
+    sim_enabled: Optional[int] = None
+    sim_start_date: Optional[str] = None
+    sim_entry_price: Optional[float] = None
+    sim_amount: Optional[float] = None
+    step_card_done: Optional[int] = None
+    step_risk_checked: Optional[int] = None
+    step_checklist_done: Optional[int] = None
+    status: Optional[str] = None
+
+
+class WatchlistPromoteReq(BaseModel):
+    account_id: int
+    amount: float
+    price: float
+    as_new_principal: bool = True
+    reason: str = "完成研学与排雷闯关，小额试水建仓"
+
+
+class DraftItemReq(BaseModel):
+    source: str = "小豆AI解析"
+    trade_date: str = Field(default_factory=lambda: date.today().isoformat())
+    account_name: str = "支付宝/天天基金"
+    holding_code: str = ""
+    holding_name: str = ""
+    category: str = "broad_index"
+    sector: str = "宽基大盘"
+    market: str = "cn_fund"
+    unit_label: str = "份"
+    action: str = "buy"
+    amount: float
+    shares: float = 0.0
+    price: float = 0.0
+    fee: float = 0.0
+    as_new_principal: bool = True
+    reason: str = ""
+    emotion: str = "calm"
+    raw_note: str = ""
+
+
+class DraftApproveReq(BaseModel):
+    trade_date: Optional[str] = None
+    account_name: Optional[str] = None
+    holding_code: Optional[str] = None
+    holding_name: Optional[str] = None
+    category: Optional[str] = None
+    sector: Optional[str] = None
+    amount: Optional[float] = None
+    price: Optional[float] = None
+    shares: Optional[float] = None
+    fee: Optional[float] = None
+    as_new_principal: Optional[bool] = None
+    reason: Optional[str] = None
+    emotion: Optional[str] = None
+
+
+class KnowledgeCreateReq(BaseModel):
+    slug: Optional[str] = None
+    level: str = "L2"
+    topic: str = "小豆定制技巧"
+    title: str = Field(min_length=1)
+    summary: str = Field(min_length=1)
+    actionable_tip: str = ""
+    quiz_question: str = ""
+    source: str = "xiaodou_ai"
+
+
+class KnowledgePatchReq(BaseModel):
+    status: Optional[str] = None
+    user_note: Optional[str] = None
+
+
+class AllocationItem(BaseModel):
+    category: str
+    target_pct: float
+    max_pct: float
+
+
+class AllocationSaveReq(BaseModel):
+    items: List[AllocationItem]
+
+
+class LearningLogReq(BaseModel):
+    log_date: str = Field(default_factory=lambda: date.today().isoformat())
+    title: str = Field(min_length=1)
+    content: str = Field(min_length=1)
+    tags: str = ""
+    stage: str = "启蒙试水期"
+
+
+# ---------- Auth Routes ----------
+@app.get("/api/health")
+def health() -> Dict[str, Any]:
+    return {"status": "ok", "app": "WealthPilot", "version": "1.3.0"}
+
+
+@app.post("/api/auth/login")
+def login(req: LoginReq) -> Dict[str, Any]:
+    if not verify_password(req.password, get_setting("password_hash", "")):
+        raise HTTPException(status_code=401, detail="密码错误")
+    expires_at = int(time.time()) + 30 * 24 * 3600
+    return {
+        "token": _sign_token(expires_at),
+        "expires_at": expires_at,
+        "password_is_default": get_setting("password_is_default", "1") == "1",
+    }
+
+
+@app.post("/api/auth/change-password", dependencies=[Depends(require_auth)])
+def change_password(req: PasswordChangeReq) -> Dict[str, Any]:
+    if not verify_password(req.old_password, get_setting("password_hash", "")):
+        raise HTTPException(status_code=400, detail="原密码不正确")
+    update_password(req.new_password)
+    return {"ok": True, "message": "密码已更新"}
+
+
+# ---------- Dashboard, Settings & Rebalance ----------
+@app.get("/api/dashboard", dependencies=[Depends(require_auth)])
+def get_dashboard() -> Dict[str, Any]:
+    return {"summary": compute_portfolio_summary(), "settings": get_all_settings_public()}
+
+
+@app.put("/api/settings", dependencies=[Depends(require_auth)])
+def put_settings(req: SettingsUpdateReq) -> Dict[str, Any]:
+    if req.monthly_budget is not None:
+        set_setting("monthly_budget", str(max(0.0, req.monthly_budget)))
+    if req.risk_max_equity_pct is not None:
+        set_setting("risk_max_equity_pct", str(min(100.0, max(0.0, req.risk_max_equity_pct))))
+    if req.single_sector_max_pct is not None:
+        set_setting("single_sector_max_pct", str(min(100.0, max(1.0, req.single_sector_max_pct))))
+    if req.investor_goal is not None:
+        set_setting("investor_goal", req.investor_goal.strip())
+    return get_all_settings_public()
+
+
+@app.get("/api/rebalance/simulate", dependencies=[Depends(require_auth)])
+def api_rebalance_simulate(new_cash: float = 2000.0) -> Dict[str, Any]:
+    return simulate_incremental_rebalance(new_cash)
+
+
+# ---------- Accounts & Holdings ----------
+@app.get("/api/accounts", dependencies=[Depends(require_auth)])
+def api_list_accounts() -> List[Dict[str, Any]]:
+    return list_accounts()
+
+
+@app.post("/api/accounts", dependencies=[Depends(require_auth)])
+def api_create_account(req: AccountReq) -> Dict[str, Any]:
+    try:
+        acc = create_account(req.name, req.account_type, req.cash_balance, req.note)
+        record_today_snapshot()
+        return acc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.put("/api/accounts/{account_id}", dependencies=[Depends(require_auth)])
+def api_update_account(account_id: int, req: AccountReq) -> Dict[str, Any]:
+    try:
+        acc = update_account(account_id, req.name, req.account_type, req.cash_balance, req.note)
+        record_today_snapshot()
+        return acc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/holdings", dependencies=[Depends(require_auth)])
+def api_list_holdings() -> List[Dict[str, Any]]:
+    return list_holdings()
+
+
+@app.post("/api/holdings", dependencies=[Depends(require_auth)])
+def api_create_holding(req: HoldingReq) -> Dict[str, Any]:
+    try:
+        return create_or_get_holding(
+            code=req.code,
+            name=req.name,
+            category=req.category,
+            sector=req.sector,
+            market=req.market,
+            account_id=req.account_id,
+            unit_label=req.unit_label,
+            current_price=req.current_price,
+            thesis=req.thesis,
+            stop_profit_pct=req.stop_profit_pct,
+            stop_loss_pct=req.stop_loss_pct,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.patch("/api/holdings/{holding_id}", dependencies=[Depends(require_auth)])
+def api_patch_holding(holding_id: int, req: HoldingPatchReq) -> Dict[str, Any]:
+    try:
+        updated = update_holding_meta(
+            holding_id=holding_id,
+            name=req.name,
+            category=req.category,
+            sector=req.sector,
+            market=req.market,
+            unit_label=req.unit_label,
+            shares=req.shares,
+            avg_cost=req.avg_cost,
+            current_price=req.current_price,
+            thesis=req.thesis,
+            stop_profit_pct=req.stop_profit_pct,
+            stop_loss_pct=req.stop_loss_pct,
+        )
+        record_today_snapshot()
+        return updated
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/holdings/{holding_id}", dependencies=[Depends(require_auth)])
+def api_delete_holding(holding_id: int) -> Dict[str, Any]:
+    delete_holding(holding_id)
+    record_today_snapshot()
+    return {"ok": True}
+
+
+@app.delete("/api/accounts/{account_id}", dependencies=[Depends(require_auth)])
+def api_delete_account(account_id: int) -> Dict[str, Any]:
+    try:
+        delete_account(account_id)
+        record_today_snapshot()
+        return {"ok": True}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ---------- Transactions ----------
+@app.get("/api/transactions", dependencies=[Depends(require_auth)])
+def api_list_transactions(limit: int = 100) -> List[Dict[str, Any]]:
+    return list_transactions(limit=limit)
+
+
+@app.post("/api/transactions", dependencies=[Depends(require_auth)])
+def api_create_transaction(req: TransactionReq) -> Dict[str, Any]:
+    try:
+        holding_id = req.holding_id
+        if req.action == "buy" and not holding_id and req.holding_code:
+            h = create_or_get_holding(
+                code=req.holding_code,
+                name=req.holding_name or req.holding_code,
+                category=req.holding_category,
+                sector=req.holding_sector,
+                market=req.holding_market,
+                account_id=req.account_id,
+                unit_label=req.holding_unit_label,
+                current_price=req.price,
+                thesis=req.holding_thesis,
+            )
+            holding_id = h["id"]
+        tx = record_transaction(
+            trade_date=req.trade_date,
+            account_id=req.account_id,
+            action=req.action,
+            amount=req.amount,
+            holding_id=holding_id,
+            shares=req.shares,
+            price=req.price,
+            fee=req.fee,
+            as_new_principal=req.as_new_principal,
+            reason=req.reason,
+            emotion=req.emotion,
+            lesson=req.lesson,
+        )
+        record_today_snapshot()
+        return tx
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.patch("/api/transactions/{tx_id}/lesson", dependencies=[Depends(require_auth)])
+def api_patch_lesson(tx_id: int, req: LessonPatchReq) -> Dict[str, Any]:
+    try:
+        return update_transaction_lesson(tx_id, req.lesson, req.reason, req.emotion)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.patch("/api/transactions/{tx_id}", dependencies=[Depends(require_auth)])
+def api_patch_transaction(tx_id: int, req: TransactionPatchReq) -> Dict[str, Any]:
+    try:
+        tx = edit_transaction(
+            tx_id,
+            trade_date=req.trade_date,
+            amount=req.amount,
+            shares=req.shares,
+            price=req.price,
+            fee=req.fee,
+            as_new_principal=req.as_new_principal,
+            reason=req.reason,
+            emotion=req.emotion,
+            lesson=req.lesson,
+        )
+        record_today_snapshot()
+        return tx
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/transactions/{tx_id}", dependencies=[Depends(require_auth)])
+def api_delete_transaction(tx_id: int, rollback: bool = True) -> Dict[str, Any]:
+    try:
+        removed = delete_transaction(tx_id, rollback_position=rollback)
+        record_today_snapshot()
+        return {"ok": True, "deleted": removed}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.patch("/api/dca-plans/{plan_id}", dependencies=[Depends(require_auth)])
+def api_patch_dca(plan_id: int, req: DcaPatchReq) -> Dict[str, Any]:
+    try:
+        return update_dca_plan(plan_id, req.frequency, req.day_of_period, req.amount, req.active, req.note)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.patch("/api/drafts/{draft_id}", dependencies=[Depends(require_auth)])
+def api_patch_draft(draft_id: int, req: DraftApproveReq) -> Dict[str, Any]:
+    try:
+        return update_draft(draft_id, req.model_dump(exclude_none=True))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/knowledge/{card_id}", dependencies=[Depends(require_auth)])
+def api_delete_knowledge(card_id: int) -> Dict[str, Any]:
+    delete_knowledge_card(card_id)
+    return {"ok": True}
+
+
+@app.get("/api/backups", dependencies=[Depends(require_auth)])
+def api_list_backups() -> List[Dict[str, Any]]:
+    return list_db_backups()
+
+
+@app.post("/api/backups", dependencies=[Depends(require_auth)])
+def api_create_backup(tag: str = "manual") -> Dict[str, Any]:
+    return create_db_backup(tag)
+
+
+@app.post("/api/backups/{backup_file}/restore", dependencies=[Depends(require_auth)])
+def api_restore_backup(backup_file: str) -> Dict[str, Any]:
+    try:
+        return restore_db_backup(backup_file)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ---------- DCA Plans ----------
+@app.get("/api/dca-plans", dependencies=[Depends(require_auth)])
+def api_list_dca() -> List[Dict[str, Any]]:
+    return list_dca_plans()
+
+
+@app.post("/api/dca-plans", dependencies=[Depends(require_auth)])
+def api_create_dca(req: DcaPlanReq) -> Dict[str, Any]:
+    try:
+        return create_dca_plan(req.holding_id, req.account_id, req.frequency, req.day_of_period, req.amount, req.note)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.patch("/api/dca-plans/{plan_id}/toggle", dependencies=[Depends(require_auth)])
+def api_toggle_dca(plan_id: int, active: bool = True) -> Dict[str, Any]:
+    try:
+        return toggle_dca_plan(plan_id, active)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/dca-plans/{plan_id}", dependencies=[Depends(require_auth)])
+def api_delete_dca(plan_id: int) -> Dict[str, Any]:
+    delete_dca_plan(plan_id)
+    return {"ok": True}
+
+
+@app.post("/api/dca-plans/{plan_id}/execute", dependencies=[Depends(require_auth)])
+def api_execute_dca(plan_id: int, req: DcaExecuteReq) -> Dict[str, Any]:
+    try:
+        tx = execute_dca_plan(plan_id, req.amount, req.price, req.as_new_principal)
+        record_today_snapshot()
+        return tx
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ---------- Watchlist & Sector Research ----------
+@app.get("/api/watchlist", dependencies=[Depends(require_auth)])
+def api_list_watchlist() -> List[Dict[str, Any]]:
+    return list_watchlist()
+
+
+@app.post("/api/watchlist", dependencies=[Depends(require_auth)])
+def api_create_watchlist(req: WatchlistCreateReq) -> Dict[str, Any]:
+    return create_watchlist_item(req.model_dump())
+
+
+@app.patch("/api/watchlist/{item_id}", dependencies=[Depends(require_auth)])
+def api_patch_watchlist(item_id: int, req: WatchlistPatchReq) -> Dict[str, Any]:
+    try:
+        return update_watchlist_item(item_id, req.model_dump(exclude_none=True))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/watchlist/{item_id}", dependencies=[Depends(require_auth)])
+def api_delete_watchlist(item_id: int) -> Dict[str, Any]:
+    delete_watchlist_item(item_id)
+    return {"ok": True}
+
+
+@app.post("/api/watchlist/{item_id}/analyze-1y", dependencies=[Depends(require_auth)])
+def api_watchlist_analyze_1y(item_id: int) -> Dict[str, Any]:
+    items = [w for w in list_watchlist() if w["id"] == item_id]
+    if not items:
+        raise HTTPException(status_code=404, detail="观察池条目不存在")
+    item = items[0]
+    if not item["code"]:
+        raise HTTPException(status_code=400, detail="请先给该板块绑定一个 6 位代表性 ETF/基金代码")
+    stats = fetch_1y_risk_stats(item["code"], item["market"])
+    if not stats:
+        raise HTTPException(status_code=502, detail="暂未拉取到近 1 年历史行情，请稍后重试或检查代码")
+    updated = update_watchlist_item(
+        item_id,
+        {
+            "current_price": stats["current_price"],
+            "year_return_pct": stats["year_return_pct"],
+            "year_max_drawdown_pct": stats["year_max_drawdown_pct"],
+            "year_percentile": stats["year_percentile"],
+            "volatility_level": stats["volatility_level"],
+            "stats_updated_at": stats["stats_updated_at"],
+            "step_risk_checked": 1,
+        },
+    )
+    return {"item": updated, "stats": stats}
+
+
+@app.post("/api/watchlist/{item_id}/promote", dependencies=[Depends(require_auth)])
+def api_watchlist_promote(item_id: int, req: WatchlistPromoteReq) -> Dict[str, Any]:
+    items = [w for w in list_watchlist() if w["id"] == item_id]
+    if not items:
+        raise HTTPException(status_code=404, detail="观察池条目不存在")
+    w = items[0]
+    code = w["code"] or f"SEC_{item_id}"
+    h = create_or_get_holding(
+        code=code,
+        name=w["name"],
+        category=w["category"],
+        sector=w["sector"],
+        market=w["market"],
+        account_id=req.account_id,
+        current_price=req.price,
+        thesis=w["plain_intro"] or req.reason,
+    )
+    tx = record_transaction(
+        trade_date=date.today().isoformat(),
+        account_id=req.account_id,
+        action="buy",
+        amount=req.amount,
+        holding_id=h["id"],
+        price=req.price,
+        as_new_principal=req.as_new_principal,
+        reason=req.reason,
+        emotion="calm",
+    )
+    update_watchlist_item(item_id, {"status": "entered", "step_checklist_done": 1})
+    record_today_snapshot()
+    return {"holding": h, "transaction": tx}
+
+
+@app.get("/api/watchlist/sector-prompt", dependencies=[Depends(require_auth)])
+def api_sector_research_prompt(sector: str) -> Dict[str, Any]:
+    sec = sector.strip() or "未知板块"
+    prompt = (
+        f"我不熟悉【{sec}】这个投资板块，请不要直接推荐我立刻买哪只基金，而是帮我做一份新手友好的《板块研学卡》：\n"
+        f"1. 用大白话解释【{sec}】在产业链里的位置和赚钱逻辑；\n"
+        "2. 说明它是偏强周期、成长景气还是防守型，以及平时应该盯哪 2~3 个硬指标；\n"
+        "3. 列出历史上这个板块最容易让人亏钱的主要风险和大坑；\n"
+        "4. 给出 1~2 个主流跟踪指数或低费率 ETF/场外联接代码（仅作观察练手抓手）；\n"
+        "5. 请额外输出一段标准 JSON（字段：sector, name, code, market, cycle_type, plain_intro, key_indicators, main_risks, suggested_max_pct），"
+        "并帮我用 `python scripts/xiaodou_import.py --sector` 导入到我的理财仓库观察池。"
+    )
+    return {"sector": sec, "prompt": prompt}
+
+
+# ---------- AI Transaction Drafts ----------
+@app.get("/api/drafts", dependencies=[Depends(require_auth)])
+def api_list_drafts(status: Optional[str] = "pending") -> List[Dict[str, Any]]:
+    return list_drafts(status=status)
+
+
+@app.post("/api/drafts", dependencies=[Depends(require_auth)])
+def api_create_drafts(payload: Union[DraftItemReq, List[DraftItemReq]]) -> Dict[str, Any]:
+    items = payload if isinstance(payload, list) else [payload]
+    created = [create_draft(i.model_dump()) for i in items]
+    return {"created_count": len(created), "drafts": created}
+
+
+@app.post("/api/drafts/{draft_id}/approve", dependencies=[Depends(require_auth)])
+def api_approve_draft(draft_id: int, req: Optional[DraftApproveReq] = None) -> Dict[str, Any]:
+    try:
+        overrides = req.model_dump(exclude_none=True) if req else None
+        tx = approve_draft(draft_id, overrides)
+        record_today_snapshot()
+        return {"ok": True, "transaction": tx}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/drafts/{draft_id}/reject", dependencies=[Depends(require_auth)])
+def api_reject_draft(draft_id: int) -> Dict[str, Any]:
+    reject_draft(draft_id)
+    return {"ok": True}
+
+
+# ---------- Knowledge Academy ----------
+@app.get("/api/knowledge", dependencies=[Depends(require_auth)])
+def api_list_knowledge(level: Optional[str] = None) -> Dict[str, Any]:
+    return list_knowledge_cards(level=level)
+
+
+@app.post("/api/knowledge", dependencies=[Depends(require_auth)])
+def api_create_knowledge(req: KnowledgeCreateReq) -> Dict[str, Any]:
+    try:
+        return create_knowledge_card(req.model_dump())
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.patch("/api/knowledge/{card_id}", dependencies=[Depends(require_auth)])
+def api_patch_knowledge(card_id: int, req: KnowledgePatchReq) -> Dict[str, Any]:
+    try:
+        return update_knowledge_card(card_id, req.status, req.user_note)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ---------- Allocations, Logs, Market, AI Export, Demo ----------
+@app.get("/api/allocations", dependencies=[Depends(require_auth)])
+def api_get_allocations() -> List[Dict[str, Any]]:
+    return list_allocation_targets()
+
+
+@app.put("/api/allocations", dependencies=[Depends(require_auth)])
+def api_put_allocations(req: AllocationSaveReq) -> List[Dict[str, Any]]:
+    return save_allocation_targets([i.model_dump() for i in req.items])
+
+
+@app.get("/api/learning-logs", dependencies=[Depends(require_auth)])
+def api_get_logs() -> List[Dict[str, Any]]:
+    return list_learning_logs()
+
+
+@app.post("/api/learning-logs", dependencies=[Depends(require_auth)])
+def api_post_log(req: LearningLogReq) -> Dict[str, Any]:
+    return create_learning_log(req.log_date, req.title, req.content, req.tags, req.stage)
+
+
+@app.get("/api/market/lookup", dependencies=[Depends(require_auth)])
+def api_lookup_quote(code: str, market: str = "auto") -> Dict[str, Any]:
+    quote = lookup_quote(code, market)
+    if not quote:
+        raise HTTPException(status_code=404, detail="未查到该代码的实时行情，请检查代码或切换为手动模式")
+    return quote
+
+
+@app.post("/api/market/sync", dependencies=[Depends(require_auth)])
+def api_sync_market() -> Dict[str, Any]:
+    res = sync_all_prices()
+    snap = record_today_snapshot()
+    return {"sync": res, "snapshot": snap}
+
+
+@app.post("/api/ai/export", dependencies=[Depends(require_auth)])
+def api_ai_export() -> Dict[str, Any]:
+    record_today_snapshot()
+    return export_ai_analysis_bundle()
+
+
+@app.post("/api/demo/load", dependencies=[Depends(require_auth)])
+def api_load_demo() -> Dict[str, Any]:
+    load_demo_data()
+    export_ai_analysis_bundle()
+    return {"ok": True, "message": "已加载演示理财成长仓库"}
+
+
+@app.post("/api/demo/clear", dependencies=[Depends(require_auth)])
+def api_clear_demo() -> Dict[str, Any]:
+    clear_all_portfolio_data()
+    return {"ok": True, "message": "已清空仓库数据"}
+
+
+# ---------- Static Web Hosting ----------
+@app.get("/manifest.json")
+def serve_manifest():
+    return FileResponse(FRONTEND_DIR / "manifest.json", media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+def serve_sw():
+    return FileResponse(FRONTEND_DIR / "sw.js", media_type="application/javascript")
+
+
+@app.get("/icon.svg")
+def serve_icon():
+    return FileResponse(FRONTEND_DIR / "icon.svg", media_type="image/svg+xml")
+
+
+@app.get("/styles.css")
+def serve_css():
+    return FileResponse(FRONTEND_DIR / "styles.css", media_type="text/css")
+
+
+@app.get("/app.js")
+def serve_js():
+    return FileResponse(FRONTEND_DIR / "app.js", media_type="application/javascript")
+
+
+if FRONTEND_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+
+@app.get("/{full_path:path}")
+def serve_spa(full_path: str, request: Request):
+    if full_path.startswith("api/"):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    index_file = FRONTEND_DIR / "index.html"
+    if index_file.exists():
+        return FileResponse(index_file)
+    return JSONResponse({"message": "WealthPilot API is running"})

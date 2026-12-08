@@ -1,0 +1,11 @@
+# 海外 VPS 服务端配置（仅占 ~10MB 内存，不影响原有服务）
+# 放到海外 VPS，使用 ./frps -c frps.toml 启动
+
+bindPort = 7000
+
+# 鉴权令牌：务必改成你自己随机生成的强密码，并与小豆里的 frpc.toml 保持一致！
+auth.method = "token"
+auth.token = "CHANGE_THIS_TO_A_STRONG_RANDOM_TOKEN"
+
+# 仅允许本地 Caddy 转发到穿透进来的 HTTP 端口（不直接裸奔暴露给公网）
+vhostHTTPPort = 18899
