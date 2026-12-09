@@ -921,14 +921,17 @@ def api_clear_demo() -> Dict[str, Any]:
 
 
 # ---------- Static Web Hosting ----------
+NO_CACHE = {"Cache-Control": "no-cache, no-store, must-revalidate"}
+
+
 @app.get("/manifest.json")
 def serve_manifest():
-    return FileResponse(FRONTEND_DIR / "manifest.json", media_type="application/manifest+json")
+    return FileResponse(FRONTEND_DIR / "manifest.json", media_type="application/manifest+json", headers=NO_CACHE)
 
 
 @app.get("/sw.js")
 def serve_sw():
-    return FileResponse(FRONTEND_DIR / "sw.js", media_type="application/javascript")
+    return FileResponse(FRONTEND_DIR / "sw.js", media_type="application/javascript", headers=NO_CACHE)
 
 
 @app.get("/icon.svg")
@@ -938,12 +941,12 @@ def serve_icon():
 
 @app.get("/styles.css")
 def serve_css():
-    return FileResponse(FRONTEND_DIR / "styles.css", media_type="text/css")
+    return FileResponse(FRONTEND_DIR / "styles.css", media_type="text/css", headers=NO_CACHE)
 
 
 @app.get("/app.js")
 def serve_js():
-    return FileResponse(FRONTEND_DIR / "app.js", media_type="application/javascript")
+    return FileResponse(FRONTEND_DIR / "app.js", media_type="application/javascript", headers=NO_CACHE)
 
 
 if FRONTEND_DIR.exists():
@@ -956,5 +959,5 @@ def serve_spa(full_path: str, request: Request):
         return JSONResponse({"detail": "Not Found"}, status_code=404)
     index_file = FRONTEND_DIR / "index.html"
     if index_file.exists():
-        return FileResponse(index_file)
+        return FileResponse(index_file, headers=NO_CACHE)
     return JSONResponse({"message": "WealthPilot API is running"})

@@ -4,10 +4,11 @@
   "webDir": "www",
   "server": {
     "androidScheme": "https",
-    "cleartext": true
+    "cleartext": true,
+    "allowNavigation": ["*"]
   },
   "android": {
     "allowMixedContent": true,
-    "backgroundColor": "#0b1120"
+    "backgroundColor": "#0f172a"
   }
 }

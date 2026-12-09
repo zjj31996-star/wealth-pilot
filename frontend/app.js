@@ -140,6 +140,10 @@ async function api(path, options = {}) {
 
 function showLock() {
   document.getElementById("loginServerUrl").value = state.serverUrl;
+  const field = document.getElementById("serverUrlField");
+  if (field && window.location.protocol.startsWith("http") && window.location.hostname !== "localhost") {
+    field.classList.add("hidden");
+  }
   document.getElementById("lockScreen").classList.remove("hidden");
   document.getElementById("appShell").classList.add("hidden");
 }
