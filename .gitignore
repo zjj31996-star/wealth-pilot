@@ -13,3 +13,5 @@ android-app/www/
 android-app/android/
 *.apk
 deploy/*.local.toml
+scripts/*.local.js
+scripts/*.local.py

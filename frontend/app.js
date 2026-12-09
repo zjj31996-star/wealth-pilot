@@ -7,7 +7,7 @@ const state = {
   chartMode: "asset",
   warehouseSub: "holdings",
   recordSub: "manual",
-  academySub: "lessons",
+  academySub: "chat",
   lessonLevelFilter: "ALL",
   sectorFilter: "全部",
   dashboard: null,
@@ -21,6 +21,10 @@ const state = {
   knowledge: null,
   logs: [],
   backups: [],
+  aiMessages: [],
+  aiSending: false,
+  pendingImageData: null,
+  pendingImageMime: "image/jpeg",
   aiBundle: null,
   rebalanceSim: null,
 };
@@ -112,7 +116,10 @@ function toast(msg) {
 }
 
 function buildUrl(path) {
-  const base = state.serverUrl ? state.serverUrl.replace(/\/+$/, "") : "";
+  let base = state.serverUrl ? state.serverUrl.replace(/\/+$/, "") : "";
+  if (!base && typeof window !== "undefined" && window.location.pathname.startsWith("/wealth-app")) {
+    base = "/wealth-app";
+  }
   return base + path;
 }
 
@@ -231,7 +238,7 @@ function renderGrowthSVG(snaps, mode) {
 
 // ---------- Data Loading ----------
 async function refreshAll() {
-  const [dash, accounts, holdings, watchlist, dcaPlans, drafts, txs, allocs, knowledge, logs, backups] = await Promise.all([
+  const [dash, accounts, holdings, watchlist, dcaPlans, drafts, txs, allocs, knowledge, logs, backups, aiMsgs] = await Promise.all([
     api("/api/dashboard"),
     api("/api/accounts"),
     api("/api/holdings"),
@@ -243,6 +250,7 @@ async function refreshAll() {
     api("/api/knowledge"),
     api("/api/learning-logs"),
     api("/api/backups").catch(() => []),
+    api("/api/ai/messages").catch(() => []),
   ]);
   state.dashboard = dash;
   state.accounts = accounts;
@@ -255,6 +263,7 @@ async function refreshAll() {
   state.knowledge = knowledge;
   state.logs = logs;
   state.backups = backups;
+  state.aiMessages = aiMsgs;
 
   if (!state.rebalanceSim) {
     state.rebalanceSim = await api(`/api/rebalance/simulate?new_cash=${dash.settings.monthly_budget || 2000}`);
@@ -1206,13 +1215,103 @@ window.deleteTxItem = async (txId) => {
   closeModal(); toast("已删除并回滚"); await refreshAll();
 };
 
-// ---------- TAB 4: Academy & Xiaodou AI ----------
+// ---------- TAB 4: AI Chat, Academy & Portfolio Review ----------
+function fmtChatMarkdown(raw) {
+  return esc(raw)
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\n/g, "<br/>");
+}
+
 function renderAcademy() {
   const ks = state.knowledge.stats;
+  const st = state.dashboard.settings;
   const subBar = `<div class="seg-tabs">
-    <button class="seg-btn ${state.academySub === "lessons" ? "active" : ""}" onclick="setAcademySub('lessons')">技巧成长学院 (${ks.mastered}/${ks.total})</button>
-    <button class="seg-btn ${state.academySub === "ai_review" ? "active" : ""}" onclick="setAcademySub('ai_review')">小豆 AI 助手与复盘</button>
+    <button class="seg-btn ${state.academySub === "chat" ? "active" : ""}" onclick="setAcademySub('chat')">AI 助手</button>
+    <button class="seg-btn ${state.academySub === "lessons" ? "active" : ""}" onclick="setAcademySub('lessons')">技巧学院 (${ks.mastered}/${ks.total})</button>
+    <button class="seg-btn ${state.academySub === "ai_review" ? "active" : ""}" onclick="setAcademySub('ai_review')">仓库体检</button>
   </div>`;
+
+  if (state.academySub === "chat") {
+    const configNotice = !st.ai_api_key_configured
+      ? `<div class="action-banner warn-strip">
+          <div><strong style="font-size:13px;">尚未填写 Gemini / 大模型 API Key</strong><div class="muted">填好 Key 即可直接对话、发截图入草稿箱和自动改持仓</div></div>
+          <button class="btn btn-xs" onclick="switchTab('settings')">去配置 Key</button>
+        </div>`
+      : "";
+
+    const msgHtml = state.aiMessages.length
+      ? state.aiMessages
+          .map((m) => {
+            let toolsHtml = "";
+            try {
+              const evs = JSON.parse(m.tool_events_json || "[]");
+              if (evs.length) {
+                toolsHtml = `<div class="chat-tools">${evs
+                  .map((ev) => {
+                    const click = ev.action ? `onclick="handleAiToolAction('${ev.action}')"` : "";
+                    const suffix = ev.action ? " →" : "";
+                    return `<button type="button" class="tool-badge ${ev.kind || "info"}" ${click}>${esc(ev.label)}${suffix}</button>`;
+                  })
+                  .join("")}</div>`;
+              }
+            } catch (_) {}
+            return `<div class="chat-row ${m.role}">
+              ${toolsHtml}
+              <div class="chat-bubble">
+                ${m.has_image ? `<div style="font-size:11px; opacity:0.85; margin-bottom:4px;">[已附带理财截图]</div>` : ""}
+                ${fmtChatMarkdown(m.content)}
+              </div>
+              <div class="muted" style="font-size:10.5px; margin-top:3px;">${(m.created_at || "").slice(5, 16)}</div>
+            </div>`;
+          })
+          .join("")
+      : `<div style="text-align:center; padding:34px 12px;">
+          <div style="font-weight:700; font-size:15px; margin-bottom:6px;">内置 AI 理财教练与数据管家</div>
+          <div class="muted">直接发文字或选一张支付宝/天天基金截图，我会帮你识图写进草稿箱、校准持仓、研学陌生板块并跑 1 年排雷、或推送新技巧卡。</div>
+        </div>`;
+
+    const imgPreview = state.pendingImageData
+      ? `<div class="chat-img-preview">
+          <img src="${state.pendingImageData}" alt="预览" />
+          <div style="flex:1;"><div style="font-size:12.5px; font-weight:600;">已附加待识别截图</div><div class="muted">发送后 AI 将自动识图解析</div></div>
+          <button type="button" class="btn btn-xs btn-ghost" onclick="clearPendingImg()">移除</button>
+        </div>`
+      : "";
+
+    document.getElementById("tab-academy").innerHTML = `
+      ${subBar}
+      ${configNotice}
+      <div class="card chat-card">
+        <div class="card-header" style="margin-bottom:8px;">
+          <h3 class="card-title">${ICONS.spark} ${esc(st.ai_model || "gemini-2.5-flash")}</h3>
+          <button class="btn btn-xs btn-ghost" onclick="clearAiChat()">清空对话</button>
+        </div>
+        <div id="chatFeed" class="chat-feed">
+          ${msgHtml}
+          ${state.aiSending ? `<div class="chat-row assistant"><div class="chat-bubble muted">AI 正在分析并调用仓库工具，请稍候...</div></div>` : ""}
+        </div>
+        <div class="chip-group" style="margin-top:8px;">
+          <button type="button" class="chip" onclick="quickAskAi('帮我体检一下当前仓库的四大类和细分板块风险，再结合我下月预算给出增量加仓建议')">体检与下月加仓</button>
+          <button type="button" class="chip" onclick="quickAskAi('我不了解 PCB/算力电子 板块，请帮我建一张板块研学卡并自动跑近 1 年最大回撤排雷')">研学 PCB 板块</button>
+          <button type="button" class="chip" onclick="quickAskAi('结合我当前仓库和学习进度，给我推送 1 张新的 3 分钟实战理财技巧卡到成长学院')">推 1 节新技巧</button>
+          <button type="button" class="chip" onclick="quickAskAi('帮我刷新全部国内 ETF 和场外基金的最新行情并汇报今天盈亏')">刷新行情并汇报</button>
+        </div>
+        ${imgPreview}
+        <div class="chat-composer">
+          <input type="file" id="chatImgInput" accept="image/*" class="hidden" onchange="onChatImgPicked(event)" />
+          <button type="button" class="icon-btn" title="上传支付宝/天天基金截图" onclick="document.getElementById('chatImgInput').click()">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+          </button>
+          <textarea id="chatInput" rows="1" placeholder="说一句话改持仓，或点左侧传截图识图入草稿箱..." ${state.aiSending ? "disabled" : ""}></textarea>
+          <button type="button" class="btn btn-sm" onclick="sendAiChat()" ${state.aiSending ? "disabled" : ""}>${state.aiSending ? "处理中" : "发送"}</button>
+        </div>
+      </div>
+    `;
+    const feed = document.getElementById("chatFeed");
+    if (feed) feed.scrollTop = feed.scrollHeight;
+    return;
+  }
 
   if (state.academySub === "lessons") {
     const levels = ["ALL", "L1", "L2", "L3", "L4"];
@@ -1323,6 +1422,85 @@ function renderAcademy() {
 
 window.setAcademySub = (sub) => { state.academySub = sub; renderAcademy(); };
 window.setLessonFilter = (lvl) => { state.lessonLevelFilter = lvl; renderAcademy(); };
+
+window.handleAiToolAction = (action) => {
+  if (action === "go_drafts") { state.recordSub = "drafts"; switchTab("record"); }
+  else if (action === "go_watchlist") { state.warehouseSub = "watchlist"; switchTab("warehouse"); }
+  else if (action === "go_lessons") { state.academySub = "lessons"; switchTab("academy"); }
+};
+
+window.onChatImgPicked = (event) => {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      const maxDim = 1280;
+      let w = img.width, h = img.height;
+      if (w > maxDim || h > maxDim) {
+        const ratio = Math.min(maxDim / w, maxDim / h);
+        w = Math.round(w * ratio);
+        h = Math.round(h * ratio);
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+      state.pendingImageData = canvas.toDataURL("image/jpeg", 0.82);
+      state.pendingImageMime = "image/jpeg";
+      renderAcademy();
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+};
+
+window.clearPendingImg = () => {
+  state.pendingImageData = null;
+  renderAcademy();
+};
+
+window.quickAskAi = (text) => {
+  const box = document.getElementById("chatInput");
+  if (box) box.value = text;
+  sendAiChat();
+};
+
+window.sendAiChat = async () => {
+  if (state.aiSending) return;
+  const box = document.getElementById("chatInput");
+  const text = (box?.value || "").trim();
+  if (!text && !state.pendingImageData) return toast("请输入消息或选择截图");
+
+  const imgData = state.pendingImageData;
+  const imgMime = state.pendingImageMime;
+  state.aiSending = true;
+  state.pendingImageData = null;
+  if (box) box.value = "";
+  renderAcademy();
+
+  try {
+    await api("/api/ai/chat", {
+      method: "POST",
+      body: JSON.stringify({ message: text, image_base64: imgData, image_mime: imgMime }),
+    });
+    await refreshAll();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    state.aiSending = false;
+    renderAcademy();
+  }
+};
+
+window.clearAiChat = async () => {
+  if (!confirm("确定清空当前 AI 对话记录吗？（不影响仓库持仓与草稿箱）")) return;
+  await api("/api/ai/messages", { method: "DELETE" });
+  state.aiMessages = [];
+  toast("对话已清空");
+  renderAcademy();
+};
 
 window.copyXiaodouEditSkill = async () => {
   const txt =
@@ -1460,6 +1638,39 @@ function renderSettings() {
 
   document.getElementById("tab-settings").innerHTML = `
     <div class="card">
+      <div class="card-header">
+        <h3 class="card-title">${ICONS.spark} 内置 AI 大模型配置</h3>
+        <span class="pill ${st.ai_api_key_configured ? "pill-down" : "pill-up"}">${st.ai_api_key_configured ? "已配置 " + esc(st.ai_api_key_masked) : "未配置 Key"}</span>
+      </div>
+      <form id="aiConfigForm">
+        <div class="form-row">
+          <div class="form-group"><label>模型引擎</label>
+            <select id="aiProvSel" name="ai_provider" onchange="onAiProviderSwitch()">
+              <option value="gemini" ${st.ai_provider === "gemini" ? "selected" : ""}>Gemini 原生 (推荐·支持识图)</option>
+              <option value="openai" ${st.ai_provider === "openai" ? "selected" : ""}>OpenAI 兼容 (DeepSeek/豆包/千问)</option>
+            </select>
+          </div>
+          <div class="form-group"><label>模型名称</label><input type="text" id="aiModelInp" name="ai_model" value="${esc(st.ai_model)}" /></div>
+        </div>
+        <div class="form-group"><label>API Key（保存在你的私有 VPS 库中；留空保持原 Key 不变）</label><input type="password" name="ai_api_key" placeholder="${st.ai_api_key_configured ? "已配置，留空不修改；输入新 Key 将覆盖" : "粘贴你的 AIza... 或 sk-... 密钥"}" /></div>
+        <div class="form-group"><label>API Base URL</label><input type="text" id="aiBaseInp" name="ai_base_url" value="${esc(st.ai_base_url)}" /></div>
+        <div class="form-row">
+          <div class="form-group"><label>写权限护栏</label>
+            <select name="ai_write_mode">
+              <option value="safe" ${st.ai_write_mode === "safe" ? "selected" : ""}>稳妥（识图/记账进草稿箱确认）</option>
+              <option value="auto" ${st.ai_write_mode === "auto" ? "selected" : ""}>全自动（直接入账+自动备份）</option>
+            </select>
+          </div>
+          <div class="form-group"><label>VPS 出口代理（Gemini 填 127.0.0.1:18080）</label><input type="text" id="aiProxyInp" name="ai_proxy_url" value="${esc(st.ai_proxy_url)}" placeholder="直连留空" /></div>
+        </div>
+        <div class="form-row">
+          <button type="submit" class="btn">保存 AI 配置</button>
+          <button type="button" class="btn btn-soft" onclick="testAiConn()">测试 AI 连通</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
       <div class="card-header"><h3 class="card-title">服务器 HTTPS 地址</h3></div>
       <div class="inline-input-btn">
         <input type="text" id="settingsServerUrl" value="${esc(state.serverUrl)}" placeholder="网页同源留空；APK 填 https://wealth.域名" />
@@ -1528,6 +1739,24 @@ function renderSettings() {
     </div>
   `;
 
+  document.getElementById("aiConfigForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const payload = {
+      ai_provider: fd.get("ai_provider"),
+      ai_model: fd.get("ai_model"),
+      ai_base_url: fd.get("ai_base_url"),
+      ai_proxy_url: fd.get("ai_proxy_url"),
+      ai_write_mode: fd.get("ai_write_mode"),
+    };
+    const keyVal = (fd.get("ai_api_key") || "").trim();
+    if (keyVal) payload.ai_api_key = keyVal;
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+    e.target.querySelector('input[name="ai_api_key"]').value = "";
+    toast("AI 模型配置已保存");
+    await refreshAll();
+  };
+
   document.getElementById("settingsForm").onsubmit = async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -1552,6 +1781,27 @@ function renderSettings() {
     } catch (err) { toast(err.message); }
   };
 }
+
+window.onAiProviderSwitch = () => {
+  const p = document.getElementById("aiProvSel").value;
+  if (p === "gemini") {
+    document.getElementById("aiModelInp").value = "gemini-2.5-flash";
+    document.getElementById("aiBaseInp").value = "https://generativelanguage.googleapis.com/v1beta";
+    document.getElementById("aiProxyInp").value = "http://127.0.0.1:18080";
+  } else {
+    document.getElementById("aiModelInp").value = "deepseek-chat";
+    document.getElementById("aiBaseInp").value = "https://api.deepseek.com/v1";
+    document.getElementById("aiProxyInp").value = "";
+  }
+};
+
+window.testAiConn = async () => {
+  toast("正在通过 VPS 测试 AI 连通...");
+  try {
+    const r = await api("/api/ai/test", { method: "POST" });
+    toast(`AI 连通成功 (${r.model})：${r.reply}`);
+  } catch (err) { toast(err.message); }
+};
 
 window.saveServerUrl = () => {
   const val = document.getElementById("settingsServerUrl").value.trim().replace(/\/+$/, "");
@@ -1614,6 +1864,11 @@ window.clearDemo = async () => {
 window.logout = () => { state.token = ""; localStorage.removeItem("wp_token"); showLock(); };
 
 // ---------- Bootstrap ----------
+document.getElementById("btnJumpAi").onclick = () => {
+  state.academySub = "chat";
+  switchTab("academy");
+};
+
 document.getElementById("btnThemeToggle").onclick = () => {
   state.theme = state.theme === "dark" ? "light" : "dark";
   localStorage.setItem("wp_theme", state.theme);
@@ -1622,11 +1877,12 @@ document.getElementById("btnThemeToggle").onclick = () => {
 
 document.getElementById("btnTestConn").onclick = async () => {
   const url = document.getElementById("loginServerUrl").value.trim().replace(/\/+$/, "");
+  const effectiveBase = url || (window.location.pathname.startsWith("/wealth-app") ? "/wealth-app" : "");
   try {
-    const r = await fetch(`${url}/api/health`);
+    const r = await fetch(`${effectiveBase}/api/health`);
     const d = await r.json();
     toast(d.status === "ok" ? `连接成功 · WealthPilot v${d.version}` : "连接异常");
-  } catch (_) { toast("无法连接服务器，请检查 HTTPS 地址与穿透状态"); }
+  } catch (_) { toast("无法连接服务器，请检查 HTTPS 地址与网络"); }
 };
 
 document.getElementById("loginForm").onsubmit = async (e) => {

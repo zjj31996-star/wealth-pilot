@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .ai_agent import handle_ai_chat, test_ai_connection
 from .analytics import (
     compute_portfolio_summary,
     export_ai_analysis_bundle,
@@ -19,6 +20,7 @@ from .analytics import (
 )
 from .db import (
     approve_draft,
+    clear_ai_messages,
     clear_all_portfolio_data,
     create_account,
     create_db_backup,
@@ -40,6 +42,7 @@ from .db import (
     get_setting,
     init_db,
     list_accounts,
+    list_ai_messages,
     list_allocation_targets,
     list_db_backups,
     list_dca_plans,
@@ -135,6 +138,18 @@ class SettingsUpdateReq(BaseModel):
     risk_max_equity_pct: Optional[float] = None
     single_sector_max_pct: Optional[float] = None
     investor_goal: Optional[str] = None
+    ai_provider: Optional[str] = None
+    ai_api_key: Optional[str] = None
+    ai_model: Optional[str] = None
+    ai_base_url: Optional[str] = None
+    ai_proxy_url: Optional[str] = None
+    ai_write_mode: Optional[str] = None
+
+
+class AiChatReq(BaseModel):
+    message: str = ""
+    image_base64: Optional[str] = None
+    image_mime: str = "image/jpeg"
 
 
 class AccountReq(BaseModel):
@@ -396,7 +411,51 @@ def put_settings(req: SettingsUpdateReq) -> Dict[str, Any]:
         set_setting("single_sector_max_pct", str(min(100.0, max(1.0, req.single_sector_max_pct))))
     if req.investor_goal is not None:
         set_setting("investor_goal", req.investor_goal.strip())
+    if req.ai_provider is not None and req.ai_provider in ("gemini", "openai"):
+        set_setting("ai_provider", req.ai_provider)
+    if req.ai_api_key is not None and req.ai_api_key.strip():
+        set_setting("ai_api_key", req.ai_api_key.strip())
+    if req.ai_model is not None and req.ai_model.strip():
+        set_setting("ai_model", req.ai_model.strip())
+    if req.ai_base_url is not None:
+        set_setting("ai_base_url", req.ai_base_url.strip())
+    if req.ai_proxy_url is not None:
+        set_setting("ai_proxy_url", req.ai_proxy_url.strip())
+    if req.ai_write_mode is not None and req.ai_write_mode in ("safe", "auto"):
+        set_setting("ai_write_mode", req.ai_write_mode)
     return get_all_settings_public()
+
+
+# ---------- Built-in AI Assistant (Gemini + OpenAI compatible) ----------
+@app.get("/api/ai/messages", dependencies=[Depends(require_auth)])
+def api_get_ai_messages() -> List[Dict[str, Any]]:
+    return list_ai_messages(limit=40)
+
+
+@app.delete("/api/ai/messages", dependencies=[Depends(require_auth)])
+def api_clear_ai_messages() -> Dict[str, Any]:
+    clear_ai_messages()
+    return {"ok": True}
+
+
+@app.post("/api/ai/chat", dependencies=[Depends(require_auth)])
+def api_ai_chat(req: AiChatReq) -> Dict[str, Any]:
+    try:
+        return handle_ai_chat(req.message, req.image_base64, req.image_mime)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.post("/api/ai/test", dependencies=[Depends(require_auth)])
+def api_ai_test() -> Dict[str, Any]:
+    try:
+        return test_ai_connection()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
 
 
 @app.get("/api/rebalance/simulate", dependencies=[Depends(require_auth)])

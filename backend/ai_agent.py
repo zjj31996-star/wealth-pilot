@@ -1,0 +1,534 @@
+import json
+from datetime import date
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+
+from .analytics import (
+    compute_portfolio_summary,
+    export_ai_analysis_bundle,
+    record_today_snapshot,
+    simulate_incremental_rebalance,
+)
+from .db import (
+    append_ai_message,
+    create_db_backup,
+    create_draft,
+    create_knowledge_card,
+    create_or_get_holding,
+    create_watchlist_item,
+    get_or_create_account_by_name,
+    get_setting,
+    list_accounts,
+    list_ai_messages,
+    list_dca_plans,
+    list_drafts,
+    list_holdings,
+    list_knowledge_cards,
+    list_transactions,
+    list_watchlist,
+    record_transaction,
+    update_holding_meta,
+    update_watchlist_item,
+)
+from .market import fetch_1y_risk_stats, sync_all_prices
+
+SYSTEM_PROMPT = """你是 WealthPilot（个人理财成长仓库）的内置 AI 理财教练与数据管家。
+用户的核心目标：不买个股，聚焦国内四大类资产（现金与稳健固收 cash_fixed、宽基与稳健指数 broad_index、行业与主题基金 sector_theme、黄金避险 gold），一边学习理财知识与技巧，一边按纪律逐步加大投入。
+
+操作准则：
+1. 涉及用户持仓、账户、收益、板块占比、观察池时，必须先调用 `get_portfolio_overview` 读取真实数据，绝不凭空编造数字。
+2. 当用户发来支付宝/天天基金/券商/招行交易或持仓截图，或口头让你记一笔账时：
+   - 稳妥模式下优先调用 `create_transaction_drafts` 写入「待核对草稿箱」，让用户核对小数点后一键确认入账；
+   - 如果用户明确说“直接帮我入账”或“直接改好持仓份额/金价”，则调用 `edit_holding` 或 `record_official_transaction`（系统会自动先做数据库快照备份）。
+3. 授人以渔：用户不了解某个新板块（如能源、PCB、有色等）时，不要直接喊单买基金，而是调用 `add_sector_watchlist` 为其建立《板块研学卡》（讲清产业链、周期属性、2~3个观察硬指标、主要风险，并自动触发近1年最大回撤与分位排雷）。
+4. 当用户想要学习新知识/技巧，或你在体检中发现用户存在明显短板（如追高心态、集中度偏高）时，可调用 `push_knowledge_card` 往「技巧成长学院」推送一张 3 分钟实战技巧卡。
+5. 回复简洁、结构清晰、有温度，使用中文，标注关键风险提示（不构成收益承诺）。"""
+
+TOOL_SCHEMAS = [
+    {
+        "name": "get_portfolio_overview",
+        "description": "获取用户当前完整的真实理财仓库数据：总资产、本金、XIRR、四大类配置、细分板块敞口、全部账户、持仓明细(含ID)、观察池、定投计划、待核对草稿、近期交易与学习进度。",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "create_transaction_drafts",
+        "description": "将识别自截图或用户口述的1笔或多笔交易写入「待核对草稿箱」，供用户在界面确认后入账。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "description": "待入草稿箱的交易列表",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "trade_date": {"type": "string", "description": "YYYY-MM-DD，默认今天"},
+                            "account_name": {"type": "string", "description": "账户名，如 支付宝/天天基金、东方财富、招商银行"},
+                            "holding_code": {"type": "string", "description": "6位基金/ETF代码或自定义如 GOLD_ACC"},
+                            "holding_name": {"type": "string", "description": "基金/标的名称"},
+                            "category": {"type": "string", "enum": ["cash_fixed", "broad_index", "sector_theme", "gold"]},
+                            "sector": {"type": "string", "description": "细分板块，如 现金固收、宽基大盘、红利低波、能源、PCB/算力电子、黄金贵金属"},
+                            "market": {"type": "string", "enum": ["cn_fund", "cn_etf", "manual"]},
+                            "unit_label": {"type": "string", "enum": ["份", "克"]},
+                            "action": {"type": "string", "enum": ["buy", "sell", "deposit", "withdraw", "dividend", "interest"]},
+                            "amount": {"type": "number", "description": "总金额（元）"},
+                            "shares": {"type": "number", "description": "份额或克数，可为0由单价反算"},
+                            "price": {"type": "number", "description": "成交单价/净值/元每克"},
+                            "fee": {"type": "number", "description": "手续费"},
+                            "reason": {"type": "string", "description": "买入/操作理由"},
+                            "emotion": {"type": "string", "enum": ["calm", "dca", "fomo", "panic", "greedy"]},
+                        },
+                        "required": ["holding_name", "action", "amount"],
+                    },
+                }
+            },
+            "required": ["items"],
+        },
+    },
+    {
+        "name": "edit_holding",
+        "description": "直接校准或修改仓库中某只已有持仓标的的份额/克数、成本均价、现价、细分板块、建仓逻辑或止盈止损线（执行前自动创建数据库备份）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "holding_id": {"type": "integer", "description": "持仓ID（需先调用 get_portfolio_overview 确认）"},
+                "shares": {"type": "number"},
+                "avg_cost": {"type": "number"},
+                "current_price": {"type": "number"},
+                "sector": {"type": "string"},
+                "thesis": {"type": "string"},
+                "stop_profit_pct": {"type": "number"},
+                "stop_loss_pct": {"type": "number"},
+            },
+            "required": ["holding_id"],
+        },
+    },
+    {
+        "name": "record_official_transaction",
+        "description": "直接记一笔正式交易到账本（仅在用户明确要求直接入账、或设为全自动模式时调用，执行前自动创建备份）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "trade_date": {"type": "string"},
+                "account_name": {"type": "string"},
+                "action": {"type": "string", "enum": ["buy", "sell", "deposit", "withdraw", "dividend", "interest"]},
+                "amount": {"type": "number"},
+                "holding_code": {"type": "string"},
+                "holding_name": {"type": "string"},
+                "category": {"type": "string", "enum": ["cash_fixed", "broad_index", "sector_theme", "gold"]},
+                "sector": {"type": "string"},
+                "market": {"type": "string", "enum": ["cn_fund", "cn_etf", "manual"]},
+                "unit_label": {"type": "string", "enum": ["份", "克"]},
+                "price": {"type": "number"},
+                "shares": {"type": "number"},
+                "fee": {"type": "number"},
+                "as_new_principal": {"type": "boolean"},
+                "reason": {"type": "string"},
+                "emotion": {"type": "string", "enum": ["calm", "dca", "fomo", "panic", "greedy"]},
+            },
+            "required": ["account_name", "action", "amount"],
+        },
+    },
+    {
+        "name": "add_sector_watchlist",
+        "description": "为陌生或关注的行业板块创建《板块研学卡》放入观察池；若提供6位代表ETF/基金代码则自动拉取近1年最大回撤和价格分位做排雷体检。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "sector": {"type": "string", "description": "细分板块名，如 能源、PCB/算力电子、有色资源"},
+                "code": {"type": "string", "description": "6位代表性ETF或场外基金代码（可选）"},
+                "name": {"type": "string", "description": "观察标的名称"},
+                "market": {"type": "string", "enum": ["cn_etf", "cn_fund"]},
+                "cycle_type": {"type": "string", "description": "如 强周期+高股息 / 高弹性成长景气 / 稳健防守"},
+                "plain_intro": {"type": "string", "description": "一句话人话讲清产业链和赚钱逻辑"},
+                "key_indicators": {"type": "string", "description": "2~3个核心观察硬指标"},
+                "main_risks": {"type": "string", "description": "主要风险与历史大坑"},
+                "suggested_max_pct": {"type": "number", "description": "建议单板块仓位上限(%)"},
+                "target_entry_price": {"type": "number", "description": "参考心理目标位（可选）"},
+            },
+            "required": ["sector", "name", "plain_intro", "key_indicators", "main_risks"],
+        },
+    },
+    {
+        "name": "push_knowledge_card",
+        "description": "向用户的「技巧成长学院」推送一张新的 3 分钟实战理财知识与技巧卡（授人以渔，不盲目推基）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "level": {"type": "string", "enum": ["L1", "L2", "L3", "L4"]},
+                "topic": {"type": "string", "description": "技巧主题，如 周期板块技巧 / 止盈纪律 / 估值分位"},
+                "title": {"type": "string"},
+                "summary": {"type": "string", "description": "核心原理（人话版）"},
+                "actionable_tip": {"type": "string", "description": "怎么用到自己仓位里的实操动作"},
+                "quiz_question": {"type": "string", "description": "1道场景自测思考题"},
+            },
+            "required": ["level", "topic", "title", "summary", "actionable_tip", "quiz_question"],
+        },
+    },
+    {
+        "name": "simulate_rebalance",
+        "description": "测算投入一笔新资金时，如何在不卖出旧仓的前提下按四大类目标比例平滑补仓。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "new_cash": {"type": "number", "description": "准备新投入的金额（元）"},
+            },
+            "required": ["new_cash"],
+        },
+    },
+    {
+        "name": "sync_market_prices",
+        "description": "立刻刷新仓库中全部国内 ETF 与场外基金的最新行情/净值并更新今日快照。",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+]
+
+
+def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Execute one local backend tool safely. Returns (result_for_llm, ui_event_badge)."""
+    if name == "get_portfolio_overview":
+        res = {
+            "summary": compute_portfolio_summary(),
+            "accounts": list_accounts(),
+            "holdings": list_holdings(),
+            "watchlist": list_watchlist(),
+            "dca_plans": list_dca_plans(),
+            "pending_drafts": list_drafts("pending"),
+            "recent_transactions": list_transactions(20),
+            "knowledge_stats": list_knowledge_cards()["stats"],
+        }
+        return res, {"tool": name, "label": "已读取实时理财仓库数据", "kind": "info"}
+
+    if name == "create_transaction_drafts":
+        items = args.get("items") or []
+        created = []
+        for item in items:
+            item.setdefault("source", "AI助手识图/解析")
+            item.setdefault("trade_date", date.today().isoformat())
+            created.append(create_draft(item))
+        return (
+            {"created_count": len(created), "drafts": created},
+            {"tool": name, "label": f"已写入 {len(created)} 笔到待核对草稿箱", "kind": "draft", "action": "go_drafts"},
+        )
+
+    if name == "edit_holding":
+        create_db_backup("ai_edit_holding")
+        updated = update_holding_meta(
+            holding_id=int(args["holding_id"]),
+            shares=args.get("shares"),
+            avg_cost=args.get("avg_cost"),
+            current_price=args.get("current_price"),
+            sector=args.get("sector"),
+            thesis=args.get("thesis"),
+            stop_profit_pct=args.get("stop_profit_pct"),
+            stop_loss_pct=args.get("stop_loss_pct"),
+        )
+        record_today_snapshot()
+        export_ai_analysis_bundle()
+        return (
+            {"ok": True, "holding": updated},
+            {"tool": name, "label": f"已校准持仓：{updated['name']}（已自动备份）", "kind": "success"},
+        )
+
+    if name == "record_official_transaction":
+        create_db_backup("ai_record_tx")
+        acc_id = get_or_create_account_by_name(args.get("account_name") or "默认资金账户")
+        holding_id = None
+        if args["action"] in ("buy", "sell"):
+            code = (args.get("holding_code") or args.get("holding_name") or "FUND").strip().upper()
+            h = create_or_get_holding(
+                code=code,
+                name=args.get("holding_name") or code,
+                category=args.get("category") or "broad_index",
+                sector=args.get("sector") or "宽基大盘",
+                market=args.get("market") or "cn_fund",
+                account_id=acc_id,
+                unit_label=args.get("unit_label") or "份",
+                current_price=float(args.get("price") or 0),
+                thesis=args.get("reason") or "",
+            )
+            holding_id = h["id"]
+        tx = record_transaction(
+            trade_date=args.get("trade_date") or date.today().isoformat(),
+            account_id=acc_id,
+            action=args["action"],
+            amount=float(args["amount"]),
+            holding_id=holding_id,
+            shares=float(args.get("shares") or 0),
+            price=float(args.get("price") or 0),
+            fee=float(args.get("fee") or 0),
+            as_new_principal=bool(args.get("as_new_principal", True)),
+            reason=args.get("reason") or "AI 助手直接入账",
+            emotion=args.get("emotion") or "calm",
+        )
+        record_today_snapshot()
+        export_ai_analysis_bundle()
+        return (
+            {"ok": True, "transaction": tx},
+            {"tool": name, "label": f"已正式入账 ¥{tx['amount']:.2f}（已自动备份）", "kind": "success"},
+        )
+
+    if name == "add_sector_watchlist":
+        item = create_watchlist_item(
+            {
+                "sector": args["sector"],
+                "code": args.get("code") or "",
+                "name": args["name"],
+                "category": "sector_theme",
+                "market": args.get("market") or "cn_etf",
+                "cycle_type": args.get("cycle_type") or "成长景气",
+                "plain_intro": args.get("plain_intro") or "",
+                "key_indicators": args.get("key_indicators") or "",
+                "main_risks": args.get("main_risks") or "",
+                "suggested_max_pct": float(args.get("suggested_max_pct") or 10.0),
+                "target_entry_price": args.get("target_entry_price"),
+            }
+        )
+        stats = None
+        if item["code"]:
+            stats = fetch_1y_risk_stats(item["code"], item["market"])
+            if stats:
+                item = update_watchlist_item(item["id"], {**stats, "step_risk_checked": 1})
+        export_ai_analysis_bundle()
+        badge_txt = f"已建【{item['sector']}】研学卡" + (f" · 1年回撤-{stats['year_max_drawdown_pct']}%" if stats else "")
+        return (
+            {"ok": True, "watchlist_item": item, "risk_stats": stats},
+            {"tool": name, "label": badge_txt, "kind": "success", "action": "go_watchlist"},
+        )
+
+    if name == "push_knowledge_card":
+        card = create_knowledge_card(
+            {
+                "level": args.get("level") or "L2",
+                "topic": args.get("topic") or "AI 定制技巧",
+                "title": args["title"],
+                "summary": args["summary"],
+                "actionable_tip": args.get("actionable_tip") or "",
+                "quiz_question": args.get("quiz_question") or "",
+                "source": "xiaodou_ai",
+            }
+        )
+        return (
+            {"ok": True, "card": card},
+            {"tool": name, "label": f"已推送新技巧卡：{card['title'][:18]}", "kind": "success", "action": "go_lessons"},
+        )
+
+    if name == "simulate_rebalance":
+        res = simulate_incremental_rebalance(float(args["new_cash"]))
+        return res, {"tool": name, "label": f"已测算 ¥{float(args['new_cash']):.0f} 增量再平衡", "kind": "info"}
+
+    if name == "sync_market_prices":
+        res = sync_all_prices()
+        record_today_snapshot()
+        return res, {"tool": name, "label": f"已刷新行情（持仓 {res['updated_count']} 只）", "kind": "info"}
+
+    return {"error": f"Unknown tool: {name}"}, {"tool": name, "label": f"未知工具 {name}", "kind": "info"}
+
+
+def _make_httpx_client() -> httpx.Client:
+    proxy_url = get_setting("ai_proxy_url", "").strip()
+    kwargs: Dict[str, Any] = {"timeout": 60.0, "follow_redirects": True}
+    if proxy_url:
+        kwargs["proxy"] = proxy_url
+    return httpx.Client(**kwargs)
+
+
+def _call_gemini_chat(
+    user_text: str,
+    image_base64: Optional[str],
+    image_mime: str,
+    history: List[Dict[str, Any]],
+) -> Tuple[str, List[Dict[str, Any]]]:
+    api_key = get_setting("ai_api_key", "").strip()
+    model = get_setting("ai_model", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    base_url = get_setting("ai_base_url", "https://generativelanguage.googleapis.com/v1beta").strip().rstrip("/")
+    url = f"{base_url}/models/{model}:generateContent?key={api_key}"
+
+    contents: List[Dict[str, Any]] = []
+    for msg in history[-10:]:
+        role = "model" if msg["role"] == "assistant" else "user"
+        contents.append({"role": role, "parts": [{"text": msg["content"]}]})
+
+    user_parts: List[Dict[str, Any]] = []
+    if user_text.strip():
+        user_parts.append({"text": user_text.strip()})
+    if image_base64:
+        user_parts.append({"inline_data": {"mime_type": image_mime or "image/jpeg", "data": image_base64}})
+    contents.append({"role": "user", "parts": user_parts})
+
+    tool_events: List[Dict[str, Any]] = []
+    write_mode = get_setting("ai_write_mode", "safe")
+    sys_text = SYSTEM_PROMPT + f"\n当前写权限模式：{'稳妥模式（识图/记账优先进草稿箱）' if write_mode == 'safe' else '全自动模式（可直接记账，写前自动备份）'}。"
+
+    with _make_httpx_client() as client:
+        for _ in range(5):
+            payload = {
+                "system_instruction": {"parts": [{"text": sys_text}]},
+                "contents": contents,
+                "tools": [{"function_declarations": TOOL_SCHEMAS}],
+                "generationConfig": {"temperature": 0.35},
+            }
+            resp = client.post(url, json=payload)
+            if resp.status_code != 200:
+                detail = resp.text[:300]
+                raise RuntimeError(f"Gemini API 返回 {resp.status_code}: {detail}")
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                raise RuntimeError("Gemini 未返回有效内容，请检查提示词或配额")
+            model_content = candidates[0].get("content") or {}
+            parts = model_content.get("parts") or []
+            contents.append({"role": "model", "parts": parts})
+
+            fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
+            if not fn_calls:
+                text_reply = "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
+                return text_reply or "已完成操作。", tool_events
+
+            fn_resp_parts = []
+            for fc in fn_calls:
+                fname = fc["name"]
+                fargs = fc.get("args") or {}
+                try:
+                    tool_res, badge = _execute_tool(fname, fargs)
+                except Exception as exc:
+                    tool_res = {"error": str(exc)}
+                    badge = {"tool": fname, "label": f"执行失败：{exc}", "kind": "error"}
+                tool_events.append(badge)
+                fn_resp_parts.append(
+                    {"functionResponse": {"name": fname, "response": {"result": tool_res}}}
+                )
+            contents.append({"role": "user", "parts": fn_resp_parts})
+
+    return "工具调用步骤已达上限，请刷新页面确认最新数据。", tool_events
+
+
+def _call_openai_chat(
+    user_text: str,
+    image_base64: Optional[str],
+    image_mime: str,
+    history: List[Dict[str, Any]],
+) -> Tuple[str, List[Dict[str, Any]]]:
+    api_key = get_setting("ai_api_key", "").strip()
+    model = get_setting("ai_model", "deepseek-chat").strip() or "deepseek-chat"
+    base_url = get_setting("ai_base_url", "https://api.deepseek.com/v1").strip().rstrip("/")
+    url = f"{base_url}/chat/completions"
+
+    write_mode = get_setting("ai_write_mode", "safe")
+    sys_text = SYSTEM_PROMPT + f"\n当前写权限模式：{'稳妥模式' if write_mode == 'safe' else '全自动模式'}。"
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_text}]
+    for msg in history[-10:]:
+        messages.append({"role": msg["role"], "content": msg["content"]})
+
+    if image_base64:
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_text or "请识别这张理财截图并提取交易记录"},
+                    {"type": "image_url", "image_url": {"url": f"data:{image_mime};base64,{image_base64}"}},
+                ],
+            }
+        )
+    else:
+        messages.append({"role": "user", "content": user_text})
+
+    openai_tools = [{"type": "function", "function": t} for t in TOOL_SCHEMAS]
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    tool_events: List[Dict[str, Any]] = []
+
+    with _make_httpx_client() as client:
+        for _ in range(5):
+            payload = {"model": model, "messages": messages, "tools": openai_tools, "temperature": 0.35}
+            resp = client.post(url, headers=headers, json=payload)
+            if resp.status_code != 200:
+                raise RuntimeError(f"AI 接口返回 {resp.status_code}: {resp.text[:300]}")
+            msg = resp.json()["choices"][0]["message"]
+            messages.append(msg)
+            tcalls = msg.get("tool_calls") or []
+            if not tcalls:
+                return (msg.get("content") or "已完成操作。").strip(), tool_events
+            for tc in tcalls:
+                fname = tc["function"]["name"]
+                try:
+                    fargs = json.loads(tc["function"].get("arguments") or "{}")
+                    tool_res, badge = _execute_tool(fname, fargs)
+                except Exception as exc:
+                    tool_res = {"error": str(exc)}
+                    badge = {"tool": fname, "label": f"执行失败：{exc}", "kind": "error"}
+                tool_events.append(badge)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "content": json.dumps(tool_res, ensure_ascii=False),
+                    }
+                )
+    return "工具调用步骤已达上限，请刷新页面确认最新数据。", tool_events
+
+
+def handle_ai_chat(
+    message: str,
+    image_base64: Optional[str] = None,
+    image_mime: str = "image/jpeg",
+) -> Dict[str, Any]:
+    api_key = get_setting("ai_api_key", "").strip()
+    if not api_key:
+        raise ValueError("尚未配置 AI API Key，请先前往「我的 → AI 模型配置」填入您的 Gemini 或其他大模型 Key")
+
+    provider = get_setting("ai_provider", "gemini").strip()
+    history = list_ai_messages(limit=12)
+
+    user_display = message.strip() or ("已发送一张理财截图，请帮我识别处理" if image_base64 else "")
+    if not user_display:
+        raise ValueError("请输入消息或上传截图")
+
+    # Strip data URI prefix if present
+    clean_b64 = None
+    if image_base64:
+        clean_b64 = image_base64.split(",", 1)[1] if "," in image_base64 else image_base64
+
+    append_ai_message("user", user_display, has_image=bool(clean_b64))
+
+    if provider == "openai":
+        reply_text, tool_events = _call_openai_chat(user_display, clean_b64, image_mime, history)
+    else:
+        reply_text, tool_events = _call_gemini_chat(user_display, clean_b64, image_mime, history)
+
+    saved = append_ai_message(
+        "assistant",
+        reply_text,
+        has_image=False,
+        tool_events_json=json.dumps(tool_events, ensure_ascii=False),
+    )
+    return {"message": saved, "tool_events": tool_events}
+
+
+def test_ai_connection() -> Dict[str, Any]:
+    api_key = get_setting("ai_api_key", "").strip()
+    if not api_key:
+        raise ValueError("请先填写并保存 AI API Key")
+    provider = get_setting("ai_provider", "gemini").strip()
+    model = get_setting("ai_model", "gemini-2.5-flash").strip()
+    base_url = get_setting("ai_base_url", "").strip().rstrip("/")
+    with _make_httpx_client() as client:
+        if provider == "openai":
+            r = client.post(
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={"model": model, "messages": [{"role": "user", "content": "只回复 OK"}], "max_tokens": 10},
+            )
+            if r.status_code != 200:
+                raise RuntimeError(f"连接失败 ({r.status_code}): {r.text[:200]}")
+            txt = r.json()["choices"][0]["message"]["content"]
+            return {"ok": True, "provider": provider, "model": model, "reply": txt}
+        else:
+            r = client.post(
+                f"{base_url}/models/{model}:generateContent?key={api_key}",
+                json={"contents": [{"role": "user", "parts": [{"text": "只回复 OK"}]}]},
+            )
+            if r.status_code != 200:
+                raise RuntimeError(f"Gemini 连接失败 ({r.status_code}): {r.text[:220]}")
+            txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            return {"ok": True, "provider": provider, "model": model, "reply": txt.strip()}

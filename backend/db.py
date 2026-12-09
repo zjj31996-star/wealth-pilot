@@ -251,6 +251,15 @@ def init_db() -> None:
                 stage TEXT NOT NULL DEFAULT '启蒙试水期',
                 created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
             );
+
+            CREATE TABLE IF NOT EXISTS ai_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                has_image INTEGER NOT NULL DEFAULT 0,
+                tool_events_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+            );
             """
         )
 
@@ -265,6 +274,12 @@ def init_db() -> None:
             "risk_max_equity_pct": "50",
             "single_sector_max_pct": "15",
             "investor_goal": "认知涨一格、仓位进一格：先打稳固收与宽基底座，学懂板块规律后再分批配置行业基金",
+            "ai_provider": "gemini",
+            "ai_api_key": "",
+            "ai_model": "gemini-2.5-flash",
+            "ai_base_url": "https://generativelanguage.googleapis.com/v1beta",
+            "ai_proxy_url": "http://127.0.0.1:18080",
+            "ai_write_mode": "safe",
         }
         for k, v in defaults.items():
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
@@ -325,7 +340,16 @@ def update_password(new_password: str) -> None:
     set_setting("password_is_default", "0")
 
 
+def _mask_secret(val: str) -> str:
+    if not val:
+        return ""
+    if len(val) <= 8:
+        return "*" * len(val)
+    return val[:4] + "****" + val[-4:]
+
+
 def get_all_settings_public() -> Dict[str, Any]:
+    ai_key = get_setting("ai_api_key", "")
     return {
         "password_is_default": get_setting("password_is_default", "1") == "1",
         "api_key": get_setting("api_key", ""),
@@ -334,7 +358,37 @@ def get_all_settings_public() -> Dict[str, Any]:
         "single_sector_max_pct": float(get_setting("single_sector_max_pct", "15")),
         "investor_goal": get_setting("investor_goal", ""),
         "preset_sectors": PRESET_SECTORS,
+        "ai_provider": get_setting("ai_provider", "gemini"),
+        "ai_api_key_configured": bool(ai_key),
+        "ai_api_key_masked": _mask_secret(ai_key),
+        "ai_model": get_setting("ai_model", "gemini-2.5-flash"),
+        "ai_base_url": get_setting("ai_base_url", "https://generativelanguage.googleapis.com/v1beta"),
+        "ai_proxy_url": get_setting("ai_proxy_url", "http://127.0.0.1:18080"),
+        "ai_write_mode": get_setting("ai_write_mode", "safe"),
     }
+
+
+def list_ai_messages(limit: int = 40) -> List[Dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM (SELECT * FROM ai_messages ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def append_ai_message(role: str, content: str, has_image: bool = False, tool_events_json: str = "[]") -> Dict[str, Any]:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO ai_messages(role, content, has_image, tool_events_json) VALUES (?, ?, ?, ?)",
+            (role, content, 1 if has_image else 0, tool_events_json),
+        )
+        return dict(conn.execute("SELECT * FROM ai_messages WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+
+def clear_ai_messages() -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM ai_messages")
 
 
 # ---------- Accounts ----------
