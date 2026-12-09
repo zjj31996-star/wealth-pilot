@@ -328,7 +328,7 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict
 
 def _make_httpx_client() -> httpx.Client:
     proxy_url = get_setting("ai_proxy_url", "").strip()
-    kwargs: Dict[str, Any] = {"timeout": 60.0, "follow_redirects": True}
+    kwargs: Dict[str, Any] = {"timeout": 90.0, "follow_redirects": True}
     if proxy_url:
         kwargs["proxy"] = proxy_url
     return httpx.Client(**kwargs)
@@ -445,10 +445,16 @@ def _call_openai_chat(
             if resp.status_code != 200:
                 raise RuntimeError(f"AI 接口返回 {resp.status_code}: {resp.text[:300]}")
             msg = resp.json()["choices"][0]["message"]
-            messages.append(msg)
             tcalls = msg.get("tool_calls") or []
             if not tcalls:
                 return (msg.get("content") or "已完成操作。").strip(), tool_events
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    "tool_calls": tcalls,
+                }
+            )
             for tc in tcalls:
                 fname = tc["function"]["name"]
                 try:
@@ -517,12 +523,13 @@ def test_ai_connection() -> Dict[str, Any]:
             r = client.post(
                 f"{base_url}/chat/completions",
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={"model": model, "messages": [{"role": "user", "content": "只回复 OK"}], "max_tokens": 10},
+                json={"model": model, "messages": [{"role": "user", "content": "只回复 OK"}], "max_tokens": 128},
             )
             if r.status_code != 200:
                 raise RuntimeError(f"连接失败 ({r.status_code}): {r.text[:200]}")
-            txt = r.json()["choices"][0]["message"]["content"]
-            return {"ok": True, "provider": provider, "model": model, "reply": txt}
+            msg = r.json()["choices"][0]["message"]
+            txt = (msg.get("content") or msg.get("reasoning_content") or "OK").strip()
+            return {"ok": True, "provider": provider, "model": model, "reply": txt[:40]}
         else:
             r = client.post(
                 f"{base_url}/models/{model}:generateContent?key={api_key}",
