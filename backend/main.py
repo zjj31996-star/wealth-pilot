@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -921,7 +921,11 @@ def api_clear_demo() -> Dict[str, Any]:
 
 
 # ---------- Static Web Hosting ----------
-NO_CACHE = {"Cache-Control": "no-cache, no-store, must-revalidate"}
+NO_CACHE = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "CDN-Cache-Control": "no-store",
+}
 
 
 @app.get("/manifest.json")
@@ -959,5 +963,10 @@ def serve_spa(full_path: str, request: Request):
         return JSONResponse({"detail": "Not Found"}, status_code=404)
     index_file = FRONTEND_DIR / "index.html"
     if index_file.exists():
-        return FileResponse(index_file, headers=NO_CACHE)
+        app_mtime = int((FRONTEND_DIR / "app.js").stat().st_mtime) if (FRONTEND_DIR / "app.js").exists() else 0
+        css_mtime = int((FRONTEND_DIR / "styles.css").stat().st_mtime) if (FRONTEND_DIR / "styles.css").exists() else 0
+        ver = f"{app_mtime}_{css_mtime}"
+        html = index_file.read_text(encoding="utf-8")
+        html = html.replace("./styles.css", f"./styles.css?v={ver}").replace("./app.js", f"./app.js?v={ver}")
+        return HTMLResponse(html, headers=NO_CACHE)
     return JSONResponse({"message": "WealthPilot API is running"})
