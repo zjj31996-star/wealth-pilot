@@ -5,6 +5,9 @@ on:
     branches: ["main", "master"]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -55,3 +58,16 @@ jobs:
           name: WealthPilot-android-apk
           path: WealthPilot-android.apk
           retention-days: 30
+
+      - name: Publish public direct-download APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" WealthPilot-android.apk --clobber
+          else
+            gh release create "$TAG" WealthPilot-android.apk \
+              --title "WealthPilot Android (永久热更新版)" \
+              --notes "免登录公开直链：直接下载 WealthPilot-android.apk 安装到安卓手机，首次绑定服务器地址后永久自动热更新。"
+          fi
