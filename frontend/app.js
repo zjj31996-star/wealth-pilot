@@ -27,6 +27,8 @@ const state = {
   pendingImageMime: "image/jpeg",
   aiBundle: null,
   rebalanceSim: null,
+  indices: null,
+  editingAiSlot: null,
 };
 
 const ICONS = {
@@ -45,10 +47,10 @@ const ICONS = {
 };
 
 const CATEGORIES = [
-  { key: "cash_fixed", label: "现金与稳健固收" },
-  { key: "broad_index", label: "宽基与稳健指数" },
-  { key: "sector_theme", label: "行业与主题基金" },
-  { key: "gold", label: "黄金避险(ETF/积存金)" },
+  { key: "cash_fixed", label: "现金与固收" },
+  { key: "broad_index", label: "宽基指数" },
+  { key: "sector_theme", label: "行业主题" },
+  { key: "gold", label: "黄金贵金属" },
 ];
 
 const EMOTIONS = [
@@ -242,7 +244,7 @@ function renderGrowthSVG(snaps, mode) {
 
 // ---------- Data Loading ----------
 async function refreshAll() {
-  const [dash, accounts, holdings, watchlist, dcaPlans, drafts, txs, allocs, knowledge, logs, backups, aiMsgs] = await Promise.all([
+  const [dash, accounts, holdings, watchlist, dcaPlans, drafts, txs, allocs, knowledge, logs, backups, aiMsgs, aiStatus, indices] = await Promise.all([
     api("/api/dashboard"),
     api("/api/accounts"),
     api("/api/holdings"),
@@ -255,6 +257,8 @@ async function refreshAll() {
     api("/api/learning-logs"),
     api("/api/backups").catch(() => []),
     api("/api/ai/messages").catch(() => []),
+    api("/api/ai/status").catch(() => ({ processing: false })),
+    api("/api/market/indices").catch(() => null),
   ]);
   state.dashboard = dash;
   state.accounts = accounts;
@@ -268,6 +272,11 @@ async function refreshAll() {
   state.logs = logs;
   state.backups = backups;
   state.aiMessages = aiMsgs;
+  if (indices) state.indices = indices;
+  if (aiStatus && aiStatus.processing) {
+    state.aiSending = true;
+    startAiPolling();
+  }
 
   if (!state.rebalanceSim) {
     state.rebalanceSim = await api(`/api/rebalance/simulate?new_cash=${dash.settings.monthly_budget || 2000}`);
@@ -381,30 +390,119 @@ function renderOverview() {
     .map(
       (a) => `<div class="legend-row">
         <span><i class="legend-dot" style="background:${a.color}"></i>${a.label}</span>
-        <span class="num"><b>${a.actual_pct}%</b> <span class="muted">/ 目标 ${a.target_pct}%</span></span>
+        <span class="num"><b>${a.actual_pct}%</b> <span class="muted">· ${fmtMoney(a.value, true)}</span></span>
       </div>`
     )
     .join("");
+
+  const idxData = state.indices || { cn: [], us: [], gold: [], sectors: [], boards_up: [], boards_down: [] };
+  const renderIdxTiles = (items, modalTab) =>
+    items
+      .map((x) => {
+        const cls = colorClass(x.change_pct);
+        const sign = x.change_pct > 0 ? "+" : "";
+        return `<div class="index-tile" onclick="openMarketDetail('${modalTab}')">
+          <div class="idx-name">${esc(x.name)}</div>
+          <div class="idx-price num">${Number(x.price).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 3 })}</div>
+          <div class="idx-chg num ${cls}">${sign}${x.change_pct.toFixed(2)}% · ${sign}${x.change.toFixed(2)}</div>
+        </div>`;
+      })
+      .join("");
+
+  const goldStripHtml = idxData.gold?.length
+    ? `<div class="indices-section">
+        <div class="indices-label">
+          <span>实时贵金属（人民币 元/克）</span>
+          <span>${esc(idxData.gold[0]?.updated_at || "")}</span>
+        </div>
+        <div class="indices-grid cols-3-fixed">
+          ${idxData.gold
+            .map((g) => {
+              const cls = colorClass(g.change_pct);
+              const sign = g.change_pct > 0 ? "+" : "";
+              const dec = g.price < 50 ? 3 : 2;
+              return `<div class="index-tile gold-tile" onclick="openMarketDetail('gold')">
+                <div class="idx-name">${esc(g.name)} <span class="muted" style="font-size:10px;">${esc(g.symbol)}</span></div>
+                <div class="idx-price num">${Number(g.price).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec })} <span class="muted" style="font-size:10px; font-weight:500;">${esc(g.unit || "")}</span></div>
+                <div class="idx-chg num ${cls}">${sign}${g.change_pct.toFixed(2)}% · ${sign}${g.change.toFixed(dec)}</div>
+              </div>`;
+            })
+            .join("")}
+        </div>
+      </div>`
+    : "";
+
+  const topSectorsPreview = (idxData.sectors || []).slice(0, 4);
+  const sectorStripHtml = topSectorsPreview.length
+    ? `<div class="indices-section">
+        <div class="indices-label">
+          <span>热门行业赛道</span>
+          <button type="button" class="btn btn-xs btn-ghost" style="padding:2px 6px;" onclick="openMarketDetail('sectors')">查看全部行业 →</button>
+        </div>
+        <div class="indices-grid cols-4">
+          ${topSectorsPreview
+            .map((sec) => {
+              const cls = colorClass(sec.change_pct);
+              const sign = sec.change_pct > 0 ? "+" : "";
+              return `<div class="index-tile" onclick="openMarketDetail('sectors')">
+                <div class="idx-name">${esc(sec.name)}</div>
+                <div class="idx-chg num ${cls}" style="font-size:13px; margin-top:3px;">${sign}${sec.change_pct.toFixed(2)}%</div>
+                <div class="muted" style="font-size:10.5px;">${esc(sec.symbol)}</div>
+              </div>`;
+            })
+            .join("")}
+        </div>
+      </div>`
+    : "";
+
+  const indicesCard =
+    idxData.gold?.length || idxData.cn?.length || idxData.us?.length
+      ? `<div class="card market-indices-card">
+          <div class="card-header" style="margin-bottom:10px;">
+            <h3 class="card-title">${ICONS.trend} 金银铂 · A股 · 美股</h3>
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <span class="muted" style="font-size:11px;">${esc(idxData.fetched_at || "")}</span>
+              <button type="button" class="btn btn-xs btn-soft" onclick="openMarketDetail('gold')">金银铂</button>
+              <button type="button" class="btn btn-xs btn-soft" onclick="openMarketDetail('indices')">指数</button>
+              <button type="button" class="btn btn-xs btn-soft" onclick="openMarketDetail('sectors')">行业</button>
+              <button type="button" class="btn btn-xs btn-ghost" onclick="refreshIndices()">刷新</button>
+            </div>
+          </div>
+          ${goldStripHtml}
+          ${idxData.cn?.length ? `<div class="indices-section">
+            <div class="indices-label"><span>A股核心指数（含科创50/100）</span><span>${esc(idxData.cn[0]?.updated_at || "")}</span></div>
+            <div class="indices-grid cols-3">${renderIdxTiles(idxData.cn.slice(0, 6), "indices")}</div>
+          </div>` : ""}
+          ${idxData.us?.length ? `<div class="indices-section">
+            <div class="indices-label"><span>美股核心指数</span><span>${esc(idxData.us[0]?.updated_at || "")}</span></div>
+            <div class="indices-grid cols-4">${renderIdxTiles(idxData.us.slice(0, 4), "indices")}</div>
+          </div>` : ""}
+          ${sectorStripHtml}
+        </div>`
+      : "";
 
   document.getElementById("tab-overview").innerHTML = `
     ${pwdWarn}
     ${draftNotice}
     ${emptyGuide}
 
-    <div class="card hero-card">
+    <div class="card hero-card" onclick="openAssetBreakdown()">
       <div class="hero-top">
-        <button class="hero-eye-btn" onclick="toggleHideAmounts()">
-          <span>总资产 (CNY)</span>
+        <button class="hero-eye-btn" onclick="event.stopPropagation(); toggleHideAmounts()">
+          <span>${s.track_cash ? "总资产 (CNY)" : "当前在投总市值 (CNY)"}</span>
           ${state.hideAmounts ? ICONS.eyeOff : ICONS.eye}
         </button>
-        <span class="hero-day-pill num ${colorClass(s.day_profit)}">今日 ${fmtSigned(s.day_profit, "", true)}</span>
+        <div style="display:flex; align-items:center; gap:6px;">
+          <span class="hero-day-pill num ${colorClass(s.has_intraday_est ? s.est_day_profit : s.day_profit)}" style="cursor:pointer;" onclick="event.stopPropagation(); openAssetBreakdown('day')" title="${s.has_intraday_est ? `含盘中估值（已确认官方 ${fmtSigned(s.day_profit, "", true)}）` : "今日已确认盈亏"}">${s.has_intraday_est ? "今日估 " + fmtSigned(s.est_day_profit, "", true) : "今日 " + fmtSigned(s.day_profit, "", true)}</span>
+          <span class="hero-day-pill">分布 →</span>
+        </div>
       </div>
       <div class="hero-value num">${fmtMoney(s.total_assets, true)}</div>
       <div class="hero-kpi-grid">
         <div class="hero-kpi">
           <div class="k-label">净投入本金</div>
           <div class="k-val num">${fmtMoney(s.net_principal, true)}</div>
-          <div class="k-sub">现金 ${fmtMoney(s.total_cash, true)}</div>
+          <div class="k-sub">${s.track_cash ? "现金 " + fmtMoney(s.total_cash, true) : "在投标的 " + (s.holdings_count || 0) + " 只"}</div>
         </div>
         <div class="hero-kpi">
           <div class="k-label">累计总盈亏</div>
@@ -413,26 +511,14 @@ function renderOverview() {
         </div>
         <div class="hero-kpi">
           <div class="k-label">XIRR 年化</div>
-          <div class="k-val num ${s.xirr_pct !== null ? colorClass(s.xirr_pct) : ""}">${s.xirr_pct !== null ? fmtSigned(s.xirr_pct, "%") : "积累中"}</div>
-          <div class="k-sub num">回撤 ${s.max_drawdown_pct}%</div>
+          <div class="k-val num ${s.xirr_pct !== null ? colorClass(s.xirr_pct) : ""}">${s.xirr_pct !== null ? fmtSigned(s.xirr_pct, "%") : "暂不年化"}</div>
+          <div class="k-sub num">${s.xirr_pct !== null ? "回撤 " + s.max_drawdown_pct + "%" : "持有" + (s.holding_span_days || 0) + "天(<90天) · 回撤" + s.max_drawdown_pct + "%"}</div>
         </div>
       </div>
     </div>
 
-    ${todayLessonCard}
+    ${indicesCard}
     ${dueDcaHtml}
-
-    <div class="card">
-      <div class="card-header">
-        <h3 class="card-title">${ICONS.scale} 增量再平衡测算</h3>
-        <span class="muted">不卖旧仓 · 新钱调仓</span>
-      </div>
-      <div class="inline-input-btn" style="margin-bottom:14px;">
-        <input type="number" id="rebalCashInput" value="${state.rebalanceSim ? state.rebalanceSim.new_cash : s.monthly_budget}" placeholder="输入下笔准备投入金额" />
-        <button class="btn btn-sm" onclick="runRebalanceCalc()">测算分配</button>
-      </div>
-      ${rebalPlan}
-    </div>
 
     <div class="card">
       <div class="card-header">
@@ -450,24 +536,14 @@ function renderOverview() {
 
     <div class="card">
       <div class="card-header">
-        <h3 class="card-title">${ICONS.pie} 四大类配置</h3>
-        <span class="pill pill-primary">${esc(s.stage.name)}</span>
+        <h3 class="card-title">${ICONS.pie} 资产类别分布</h3>
+        <span class="muted">权益占比 ${s.equity_ratio}%</span>
       </div>
-      <div class="donut-layout" style="margin-bottom:14px;">
+      <div class="donut-layout">
         ${renderDonutSVG(s.allocations)}
         <div class="donut-legend">${allocRows}</div>
       </div>
-      <div class="divider-top">
-        <div style="display:flex; justify-content:space-between; font-size:12px;">
-          <span class="sec-text">权益基金占比护栏</span>
-          <span class="num ${eqOver ? "up" : ""}"><b>${s.equity_ratio}%</b> / 上限 ${s.risk_max_equity_pct}%</span>
-        </div>
-        <div class="bar-track"><div class="bar-fill ${eqOver ? "danger" : ""}" style="width:${eqPct}%"></div></div>
-        <div class="muted">${esc(s.stage.tip)}</div>
-      </div>
     </div>
-
-    ${alertsHtml ? `<div class="card"><div class="card-header"><h3 class="card-title">${ICONS.shield} 纪律与风险提醒</h3></div>${alertsHtml}</div>` : ""}
   `;
 }
 
@@ -542,13 +618,38 @@ function renderWarehouse() {
     const holdingCards = filtered.length
       ? filtered
           .map(
-            (h) => `<div class="list-item clickable" onclick="openEditHolding(${h.id})">
+            (h) => {
+              const isGoldSpot = h.market === "manual" && (h.category === "gold" || h.unit_label === "克");
+              const priceDecimals = h.unit_label === "克" ? 2 : 4;
+              const priceTag = h.price_is_today
+                ? `现价 ${Number(h.current_price).toFixed(priceDecimals)} (今日 <b class="${colorClass(h.day_pct)}">${fmtSigned(h.day_pct, "%")}</b>)`
+                : h.est_day_pct !== null && h.est_day_pct !== undefined
+                  ? `盘中估 ${Number(h.est_price || h.current_price).toFixed(priceDecimals)} (<b class="${colorClass(h.est_day_pct)}">${fmtSigned(h.est_day_pct, "%")}</b>)`
+                  : `净值 ${Number(h.current_price).toFixed(priceDecimals)} (${h.price_date ? esc(h.price_date.slice(5)) : "最新"} <b class="${colorClass(h.latest_day_pct ?? h.day_pct)}">${fmtSigned(h.latest_day_pct ?? h.day_pct, "%")}</b>)`;
+              const holdPill =
+                h.holding_days !== null && h.holding_days !== undefined
+                  ? h.unit_label === "份"
+                    ? Number(h.locked_7d_shares || 0) > 0.01
+                      ? `<span class="pill" style="background:rgba(245,158,11,0.14); color:#b45309;">持有${h.holding_days}天 · ${Number(h.locked_7d_shares).toFixed(1)}份待满7天(${String(h.next_free_7d_date || "").slice(5)}免1.5%)</span>`
+                      : `<span class="pill pill-down">持有${h.holding_days}天 · 已满7天免赎回费</span>`
+                    : `<span class="pill">持有${h.holding_days}天</span>`
+                  : "";
+              const subTagPills = (h.sub_tags || "")
+                .split(/[,，、;；]+/)
+                .map((t) => t.trim())
+                .filter(Boolean)
+                .map((t) => `<span class="pill" style="background:var(--surface-subtle); color:var(--text-secondary);">${esc(t)}</span>`)
+                .join("");
+              return `<div class="list-item clickable" onclick="openEditHolding(${h.id})">
               <div class="list-top">
                 <div>
                   <div style="font-weight:700; font-size:15px;">${esc(h.name)} <span class="muted num">${esc(h.code)}</span></div>
                   <div style="margin-top:5px; display:flex; gap:5px; flex-wrap:wrap;">
                     <span class="pill pill-primary">#${esc(h.sector)}</span>
+                    ${subTagPills}
                     <span class="pill">${esc(h.account_name)}</span>
+                    ${holdPill}
+                    ${isGoldSpot ? `<span class="pill pill-gold">Au99.99参考·不含点差</span>` : ""}
                   </div>
                 </div>
                 <div style="text-align:right;">
@@ -558,12 +659,13 @@ function renderWarehouse() {
                   </span>
                 </div>
               </div>
-              <div class="muted divider-top num" style="display:flex; justify-content:space-between; font-size:11.5px;">
-                <span>持有 ${Number(h.shares).toFixed(2)}${esc(h.unit_label)} · 成本 ${Number(h.avg_cost).toFixed(4)}</span>
-                <span>现价 ${Number(h.current_price).toFixed(4)} (<b class="${colorClass(h.day_pct)}">${fmtSigned(h.day_pct, "%")}</b>)</span>
+              <div class="muted divider-top num" style="display:flex; justify-content:space-between; font-size:11.5px; gap:8px;">
+                <span>持有 ${Number(h.shares).toFixed(2)}${esc(h.unit_label)} · 成本 ${Number(h.avg_cost).toFixed(priceDecimals)}</span>
+                <span>${priceTag}</span>
               </div>
-              ${h.thesis ? `<div class="muted" style="margin-top:6px;">建仓逻辑：${esc(h.thesis)}</div>` : ""}
-            </div>`
+              ${(h.thesis || "").trim() ? `<div class="muted" style="margin-top:6px;">备注：${esc(h.thesis)}</div>` : ""}
+            </div>`;
+            }
           )
           .join("")
       : `<div class="muted" style="text-align:center; padding:26px 0;">暂无持仓，可去「记账」录入或让小豆帮您直接编辑导入</div>`;
@@ -637,7 +739,7 @@ function renderWarehouse() {
               <div style="display:grid; grid-template-columns:1fr 1fr; gap:7px;">
                 <button class="btn btn-xs btn-ghost" onclick="analyzeWatchlist1Y(${w.id})">近 1 年排雷体检</button>
                 <button class="btn btn-xs btn-ghost" onclick="toggleSimWatchlist(${w.id})">${w.sim_enabled ? "重置模拟起点" : "0 元模拟观察"}</button>
-                <button class="btn btn-xs btn-soft" onclick="copySectorPrompt('${esc(w.sector)}')">让小豆写研学卡</button>
+                <button class="btn btn-xs btn-soft" onclick="copySectorPrompt('${esc(w.sector)}')">复制外部研学提示词</button>
                 <button class="btn btn-xs" onclick="openPromoteWatchlist(${w.id})">闯关试水进场</button>
               </div>
             </div>`;
@@ -650,9 +752,13 @@ function renderWarehouse() {
       <div class="card">
         <div class="card-header">
           <h3 class="card-title">${ICONS.spark} 板块研学与模拟观察</h3>
-          <button class="btn btn-xs" onclick="openCreateWatchlist()">探索新板块</button>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button class="btn btn-xs btn-soft" onclick="openExternalPromptModal()">外部 AI 提示词</button>
+            <button class="btn btn-xs btn-soft" onclick="openExternalJsonImport()">JSON 导入</button>
+            <button class="btn btn-xs" onclick="openCreateWatchlist()">探索新板块</button>
+          </div>
         </div>
-        <div class="muted" style="margin-bottom:12px;">先让小豆拆解板块逻辑、看近 1 年最大回撤与分位，0 元模拟观察后再轻仓进场。</div>
+        <div class="muted" style="margin-bottom:12px;">可复制提示词让 ChatGPT / Claude / DeepSeek 深度分析后，再把返回的 JSON 一键导入观察池并自动 1 年排雷。</div>
         ${wCards}
       </div>
     `;
@@ -749,8 +855,12 @@ window.toggleSimWatchlist = async (id) => {
 
 window.copySectorPrompt = async (sector) => {
   const res = await api(`/api/watchlist/sector-prompt?sector=${encodeURIComponent(sector)}`);
-  await navigator.clipboard.writeText(res.prompt);
-  toast(`已复制【${sector}】研学指令，直接发给小豆即可`);
+  try {
+    await navigator.clipboard.writeText(res.prompt);
+    toast(`已复制【${sector}】外部 AI 研学提示词，发给强模型后点「JSON 导入」即可入库`);
+  } catch {
+    openPromptPreviewModal(`【${sector}】外部 AI 研学提示词`, res.prompt);
+  }
 };
 
 window.openPromoteWatchlist = (id) => {
@@ -852,15 +962,16 @@ window.openCreateHolding = () => {
         <div class="form-group"><label>现价/净值</label><input type="number" step="0.0001" id="hPrice" name="current_price" value="1" /></div>
       </div>
       <div class="form-row">
-        <div class="form-group"><label>四大类</label><select name="category">${catOpts}</select></div>
-        <div class="form-group"><label>细分板块</label><input type="text" name="sector" list="secList" value="宽基大盘" /><datalist id="secList">${secData}</datalist></div>
+        <div class="form-group"><label>资产大类</label><select name="category">${catOpts}</select></div>
+        <div class="form-group"><label>一级分类</label><input type="text" name="sector" list="secList" value="成长宽基(双创)" /><datalist id="secList">${secData}</datalist></div>
       </div>
+      <div class="form-group"><label>二级属性标签（选填，逗号分隔，如：偏半导体,主动混合）</label><input type="text" name="sub_tags" placeholder="可留空" /></div>
       <div class="form-row">
         <div class="form-group"><label>行情源</label><select id="hMarket" name="market"><option value="cn_fund">场外基金</option><option value="cn_etf">场内 ETF</option><option value="manual">手动/积存金</option></select></div>
         <div class="form-group"><label>单位</label><select name="unit_label"><option value="份">份</option><option value="克">克（积存金）</option></select></div>
       </div>
       <div class="form-group"><label>所属账户</label><select name="account_id">${accOpts}</select></div>
-      <div class="form-group"><label>建仓核心逻辑</label><textarea name="thesis" rows="2"></textarea></div>
+      <div class="form-group"><label>备注（选填）</label><textarea name="thesis" rows="2" placeholder="选填，不填则留空"></textarea></div>
       <button type="submit" class="btn btn-full">加入仓库</button>
     </form>`
   );
@@ -872,6 +983,7 @@ window.openCreateHolding = () => {
         method: "POST",
         body: JSON.stringify({
           code: fd.get("code"), name: fd.get("name"), category: fd.get("category"), sector: fd.get("sector") || "其他主题",
+          sub_tags: fd.get("sub_tags") || "",
           market: fd.get("market"), unit_label: fd.get("unit_label"), account_id: Number(fd.get("account_id")),
           current_price: Number(fd.get("current_price") || 0), thesis: fd.get("thesis") || "",
         }),
@@ -906,13 +1018,14 @@ window.openEditHolding = (id) => {
       </div>
       <div class="form-row">
         <div class="form-group"><label>最新价/净值</label><input type="number" step="0.0001" name="current_price" value="${h.current_price}" /></div>
-        <div class="form-group"><label>细分板块</label><input type="text" name="sector" value="${esc(h.sector)}" /></div>
+        <div class="form-group"><label>一级分类</label><input type="text" name="sector" value="${esc(h.sector)}" /></div>
       </div>
       <div class="form-row">
-        <div class="form-group"><label>大类</label><select name="category">${catOpts}</select></div>
+        <div class="form-group"><label>资产大类</label><select name="category">${catOpts}</select></div>
         <div class="form-group"><label>名称</label><input type="text" name="name" value="${esc(h.name)}" required /></div>
       </div>
-      <div class="form-group"><label>建仓核心逻辑</label><textarea name="thesis" rows="2">${esc(h.thesis)}</textarea></div>
+      <div class="form-group"><label>二级属性标签（选填，逗号分隔，如 偏半导体,主动混合）</label><input type="text" name="sub_tags" value="${esc(h.sub_tags || "")}" placeholder="可留空" /></div>
+      <div class="form-group"><label>备注（选填）</label><textarea name="thesis" rows="2" placeholder="选填，不填则留空">${esc(h.thesis)}</textarea></div>
       <div class="form-row">
         <div class="form-group"><label>止盈线 (%)</label><input type="number" name="stop_profit_pct" value="${h.stop_profit_pct ?? ""}" /></div>
         <div class="form-group"><label>回撤警报线 (%)</label><input type="number" name="stop_loss_pct" value="${h.stop_loss_pct ?? ""}" /></div>
@@ -931,6 +1044,7 @@ window.openEditHolding = (id) => {
       body: JSON.stringify({
         name: fd.get("name"), shares: Number(fd.get("shares")), avg_cost: Number(fd.get("avg_cost")),
         current_price: Number(fd.get("current_price")), category: fd.get("category"), sector: fd.get("sector"),
+        sub_tags: fd.get("sub_tags") || "",
         thesis: fd.get("thesis") || "",
         stop_profit_pct: fd.get("stop_profit_pct") !== "" ? Number(fd.get("stop_profit_pct")) : null,
         stop_loss_pct: fd.get("stop_loss_pct") !== "" ? Number(fd.get("stop_loss_pct")) : null,
@@ -991,15 +1105,10 @@ function renderRecord() {
     ...state.holdings.map((h) => `<option value="${h.id}">${esc(h.name)} (${esc(h.code)}) · 现价 ${h.current_price}</option>`),
   ].join("");
   const catOpts = CATEGORIES.map((c) => `<option value="${c.key}">${c.label}</option>`).join("");
-  const emoChips = EMOTIONS.map(
-    (e, i) => `<button type="button" class="chip ${i === 0 ? "active" : ""}" data-emo="${e.key}" onclick="pickEmotion(this)">${e.label}</button>`
-  ).join("");
-
   const txList = state.transactions.length
     ? state.transactions
         .slice(0, 20)
         .map((t) => {
-          const emo = EMOTIONS.find((x) => x.key === t.emotion)?.label || t.emotion;
           const target = t.holding_name ? `${t.holding_name} (${t.holding_code})` : t.account_name;
           return `<div class="list-item clickable" onclick="openEditTxModal(${t.id})">
             <div class="list-top">
@@ -1007,11 +1116,10 @@ function renderRecord() {
               <div class="num" style="font-weight:700;">${fmtMoney(t.amount, true)}</div>
             </div>
             <div class="muted" style="margin-top:6px; display:flex; justify-content:space-between;">
-              <span>${t.trade_date} · ${emo}</span>
-              ${t.realized_pnl ? `<span class="num ${colorClass(t.realized_pnl)}">实现 ${fmtSigned(t.realized_pnl)}</span>` : "<span>点击编辑/复盘</span>"}
+              <span>${t.trade_date}${t.shares > 0 ? ` · ${Number(t.shares).toFixed(2)}份 @ ${Number(t.price).toFixed(4)}` : ""}</span>
+              ${t.realized_pnl ? `<span class="num ${colorClass(t.realized_pnl)}">实现 ${fmtSigned(t.realized_pnl)}</span>` : "<span>编辑</span>"}
             </div>
-            ${t.reason ? `<div class="muted" style="margin-top:4px;">理由：${esc(t.reason)}</div>` : ""}
-            ${t.lesson ? `<div style="margin-top:4px; font-size:12px; color:var(--primary-text);">复盘：${esc(t.lesson)}</div>` : ""}
+            ${t.reason ? `<div class="muted" style="margin-top:4px;">备注：${esc(t.reason)}</div>` : ""}
           </div>`;
         })
         .join("")
@@ -1048,7 +1156,7 @@ function renderRecord() {
             </div>
             <div class="form-row">
               <div class="form-group"><label>名称</label><input type="text" id="newHName" name="holding_name" /></div>
-              <div class="form-group"><label>细分板块</label><input type="text" name="holding_sector" value="宽基大盘" /></div>
+              <div class="form-group"><label>细分板块</label><input type="text" name="holding_sector" value="大盘宽基" /></div>
             </div>
             <div class="form-row">
               <div class="form-group"><label>四大类</label><select name="holding_category">${catOpts}</select></div>
@@ -1067,8 +1175,7 @@ function renderRecord() {
           <div class="form-group"><label>资金来源</label><select name="as_new_principal"><option value="1">新投入资金（计入新增本金）</option><option value="0">从账户闲置现金扣款</option></select></div>
         </div>
 
-        <div class="form-group"><label>本次心态标签</label><div class="chip-group">${emoChips}</div></div>
-        <div class="form-group"><label>操作理由</label><textarea name="reason" rows="2" placeholder="记录为什么做这笔操作，方便 3 个月后复盘"></textarea></div>
+        <div class="form-group"><label>备注（选填）</label><textarea name="reason" rows="2" placeholder="选填，不填则留空"></textarea></div>
         <button type="submit" class="btn btn-full">确认入账</button>
       </form>
     </div>
@@ -1188,14 +1295,13 @@ window.openEditTxModal = (txId) => {
   const t = state.transactions.find((x) => x.id === txId);
   if (!t) return;
   openModal(
-    `编辑流水与复盘 · ${t.trade_date}`,
+    `编辑流水 · ${t.trade_date}`,
     `<form id="editTxForm">
       <div class="form-row">
         <div class="form-group"><label>日期</label><input type="date" name="trade_date" value="${t.trade_date}" required /></div>
         <div class="form-group"><label>金额 (¥)</label><input type="number" step="0.01" name="amount" value="${t.amount}" required /></div>
       </div>
-      <div class="form-group"><label>操作理由</label><textarea name="reason" rows="2">${esc(t.reason)}</textarea></div>
-      <div class="form-group"><label>事后复盘感悟</label><textarea name="lesson" rows="3">${esc(t.lesson)}</textarea></div>
+      <div class="form-group"><label>备注（选填）</label><textarea name="reason" rows="2" placeholder="选填，不填则留空">${esc(t.reason)}</textarea></div>
       <div class="form-row">
         <button type="submit" class="btn">保存修改</button>
         <button type="button" class="btn btn-danger-soft" onclick="deleteTxItem(${t.id})">删除并回滚</button>
@@ -1207,7 +1313,7 @@ window.openEditTxModal = (txId) => {
     const fd = new FormData(e.target);
     await api(`/api/transactions/${txId}`, {
       method: "PATCH",
-      body: JSON.stringify({ trade_date: fd.get("trade_date"), amount: Number(fd.get("amount")), reason: fd.get("reason"), lesson: fd.get("lesson") }),
+      body: JSON.stringify({ trade_date: fd.get("trade_date"), amount: Number(fd.get("amount")), reason: fd.get("reason") }),
     });
     closeModal(); toast("流水已更新"); await refreshAll();
   };
@@ -1220,6 +1326,10 @@ window.deleteTxItem = async (txId) => {
 };
 
 // ---------- TAB 4: AI Chat, Academy & Portfolio Review ----------
+function fmtTokens(n) {
+  return Number(n || 0).toLocaleString("zh-CN");
+}
+
 function fmtChatMarkdown(raw) {
   return esc(raw)
     .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
@@ -1260,13 +1370,21 @@ function renderAcademy() {
                   .join("")}</div>`;
               }
             } catch (_) {}
+            let usageText = "";
+            try {
+              const mu = JSON.parse(m.usage_json || "{}");
+              if (mu && mu.total_tokens > 0) {
+                const callsSuffix = mu.calls > 1 ? ` · ${mu.calls}轮` : "";
+                usageText = ` · ↑${fmtTokens(mu.prompt_tokens)} ↓${fmtTokens(mu.completion_tokens)} (${fmtTokens(mu.total_tokens)} tok${callsSuffix})`;
+              }
+            } catch (_) {}
             return `<div class="chat-row ${m.role}">
               ${toolsHtml}
               <div class="chat-bubble">
                 ${m.has_image ? `<div style="font-size:11px; opacity:0.85; margin-bottom:4px;">[已附带理财截图]</div>` : ""}
                 ${fmtChatMarkdown(m.content)}
               </div>
-              <div class="muted" style="font-size:10.5px; margin-top:3px;">${(m.created_at || "").slice(5, 16)}</div>
+              <div class="muted" style="font-size:10.5px; margin-top:3px;">${(m.created_at || "").slice(5, 16)}${usageText}</div>
             </div>`;
           })
           .join("")
@@ -1283,19 +1401,43 @@ function renderAcademy() {
         </div>`
       : "";
 
+    const aiUsage = st.ai_usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, calls: 0 };
     document.getElementById("tab-academy").innerHTML = `
       ${subBar}
       ${configNotice}
       <div class="card chat-card">
-        <div class="card-header" style="margin-bottom:8px;">
-          <h3 class="card-title">${ICONS.spark} ${esc(st.ai_model || "gemini-2.5-flash")}</h3>
-          <button class="btn btn-xs btn-ghost" onclick="clearAiChat()">清空对话</button>
+        <div class="card-header" style="margin-bottom:8px; gap:8px; flex-wrap:wrap;">
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            <h3 class="card-title" id="aiChatModelTitle">${ICONS.spark} ${esc(st.ai_model || "gemini-2.5-flash")}</h3>
+            ${(() => {
+              const profs = st.ai_profiles || {};
+              const activeSlot = st.ai_active_slot || "slot1";
+              return ["slot1", "slot2"].map((sl) => {
+                const p = profs[sl] || {};
+                const shortName = sl === "slot1" ? "方案1" : "方案2";
+                const isAct = activeSlot === sl;
+                return `<button type="button" data-ai-slot="${sl}" class="btn btn-xs ${isAct ? "" : "btn-ghost"}" style="padding:2px 7px;" title="${esc((p.label || shortName) + (p.model ? " · " + p.model : ""))}" onclick="switchAiSlot('${sl}')">${shortName}${isAct ? " ✓" : ""}</button>`;
+              }).join("");
+            })()}
+          </div>
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            ${(() => {
+              const tMode = st.ai_thinking_mode === "deep" ? "deep" : "fast";
+              return `
+                <button type="button" data-ai-think="fast" class="btn btn-xs ${tMode === "fast" ? "" : "btn-ghost"}" style="padding:2px 7px;" title="直接回答 · 速度较快" onclick="setAiThinkingMode('fast')">⚡ 极速</button>
+                <button type="button" data-ai-think="deep" class="btn btn-xs ${tMode === "deep" ? "" : "btn-ghost"}" style="padding:2px 7px;" title="深度思考 · 主动联网搜研报推演" onclick="setAiThinkingMode('deep')">🧠 深度</button>
+              `;
+            })()}
+            <span class="pill" style="font-size:11px; padding:3px 8px;" title="累计输入 ${fmtTokens(aiUsage.prompt_tokens)} / 输出 ${fmtTokens(aiUsage.completion_tokens)} · 共 ${aiUsage.calls || 0} 次请求">累计 ${fmtTokens(aiUsage.total_tokens)} tok</span>
+            <button class="btn btn-xs btn-ghost" onclick="clearAiChat()">清空对话</button>
+          </div>
         </div>
         <div id="chatFeed" class="chat-feed">
           ${msgHtml}
-          ${state.aiSending ? `<div class="chat-row assistant"><div class="chat-bubble muted">AI 正在分析并调用仓库工具，请稍候...</div></div>` : ""}
+          ${state.aiSending ? `<div class="chat-row assistant"><div class="chat-bubble muted">☁️ 已上传云端，AI 正在后台处理并自动保存（切后台或锁屏不影响）...</div></div>` : ""}
         </div>
         <div class="chip-group" style="margin-top:8px;">
+          <button type="button" class="chip" onclick="quickAskAi('请联网搜索我当前持仓涉及板块的最新研报与市场新闻，结合我的持仓给出分析')">联网搜最新研报</button>
           <button type="button" class="chip" onclick="quickAskAi('帮我体检一下当前仓库的四大类和细分板块风险，再结合我下月预算给出增量加仓建议')">体检与下月加仓</button>
           <button type="button" class="chip" onclick="quickAskAi('我不了解 PCB/算力电子 板块，请帮我建一张板块研学卡并自动跑近 1 年最大回撤排雷')">研学 PCB 板块</button>
           <button type="button" class="chip" onclick="quickAskAi('结合我当前仓库和学习进度，给我推送 1 张新的 3 分钟实战理财技巧卡到成长学院')">推 1 节新技巧</button>
@@ -1359,10 +1501,10 @@ function renderAcademy() {
     .map(
       (x) => `<div style="margin-bottom:10px;">
         <div class="legend-row" style="margin-bottom:4px;">
-          <span><b>#${esc(x.sector)}</b> ${x.over_limit ? `<span class="pill pill-up">超单板块上限</span>` : ""}</span>
+          <span><b>#${esc(x.sector)}</b></span>
           <span class="num">${fmtMoney(x.value, true)} · <b>${x.pct}%</b></span>
         </div>
-        <div class="bar-track" style="margin:0; height:6px;"><div class="bar-fill ${x.over_limit ? "danger" : ""}" style="width:${Math.min(100, x.pct)}%"></div></div>
+        <div class="bar-track" style="margin:0; height:6px;"><div class="bar-fill" style="width:${Math.min(100, x.pct)}%"></div></div>
       </div>`
     )
     .join("");
@@ -1403,19 +1545,17 @@ function renderAcademy() {
         <h3 class="card-title">${ICONS.spark} 小豆 AI 数据编辑与复盘中枢</h3>
       </div>
       <div class="sec-text" style="margin-bottom:12px;">把下面指令发给小豆一次，它就能按 <code>XIAODOU_GUIDE.md</code> 安全帮你改持仓、修错账、导入截图到草稿箱、调定投或做深度复盘（每次修改自动快照备份）。</div>
-      <div class="form-row">
-        <button class="btn btn-sm" onclick="copyXiaodouEditSkill()">复制小豆编辑授权指令</button>
-        <button class="btn btn-sm btn-soft" onclick="generateAiBundle()">导出最新仓库报告</button>
+      <div class="form-row" style="flex-wrap:wrap; gap:8px;">
+        <button class="btn btn-sm" onclick="openExternalPromptModal()">一键复制外部 AI 提示词</button>
+        <button class="btn btn-sm btn-soft" onclick="openExternalJsonImport()">JSON 结论一键导入</button>
+        <button class="btn btn-sm btn-ghost" onclick="generateAiBundle()">导出最新仓库报告</button>
+        <button class="btn btn-sm btn-ghost" onclick="copyXiaodouEditSkill()">复制小豆编辑授权指令</button>
       </div>
       ${aiPreview}
     </div>
     <div class="card">
-      <div class="card-header"><h3 class="card-title">细分板块敞口透视</h3><span class="muted">单板块上限 ${s.single_sector_max_pct}%</span></div>
+      <div class="card-header"><h3 class="card-title">一级分类占比分布</h3><span class="muted">共 ${s.holdings_count || 0} 只标的</span></div>
       ${secRows || '<div class="muted">暂无持仓</div>'}
-    </div>
-    <div class="card">
-      <div class="card-header"><h3 class="card-title">交易心态行为体检</h3></div>
-      ${emoHtml}
     </div>
     <div class="card">
       <div class="card-header"><h3 class="card-title">个人成长日记</h3><button class="btn btn-xs btn-ghost" onclick="openNewLog()">写日记</button></div>
@@ -1471,6 +1611,46 @@ window.quickAskAi = (text) => {
   sendAiChat();
 };
 
+let aiPollTimer = null;
+let aiPollCount = 0;
+
+function stopAiPolling() {
+  if (aiPollTimer) {
+    clearTimeout(aiPollTimer);
+    aiPollTimer = null;
+  }
+  aiPollCount = 0;
+}
+
+function startAiPolling() {
+  if (aiPollTimer) return;
+  aiPollCount = 0;
+  const tick = async () => {
+    aiPollTimer = null;
+    aiPollCount += 1;
+    try {
+      const st = await api("/api/ai/status");
+      if (st && st.processing && aiPollCount < 120) {
+        aiPollTimer = setTimeout(tick, 1500);
+        return;
+      }
+    } catch (_) {
+      if (aiPollCount < 120) {
+        aiPollTimer = setTimeout(tick, 2000);
+        return;
+      }
+    }
+    state.aiSending = false;
+    stopAiPolling();
+    try {
+      await refreshAll();
+    } catch (_) {
+      renderAcademy();
+    }
+  };
+  aiPollTimer = setTimeout(tick, 1200);
+}
+
 window.sendAiChat = async () => {
   if (state.aiSending) return;
   const box = document.getElementById("chatInput");
@@ -1485,15 +1665,24 @@ window.sendAiChat = async () => {
   renderAcademy();
 
   try {
-    await api("/api/ai/chat", {
+    const res = await api("/api/ai/chat", {
       method: "POST",
       body: JSON.stringify({ message: text, image_base64: imgData, image_mime: imgMime }),
     });
+    if (res && res.status === "processing") {
+      if (res.message && !state.aiMessages.some((m) => m.id === res.message.id)) {
+        state.aiMessages.push(res.message);
+      }
+      toast("已上传云端，后台自动处理保存中");
+      renderAcademy();
+      startAiPolling();
+      return;
+    }
+    state.aiSending = false;
     await refreshAll();
   } catch (err) {
-    toast(err.message);
-  } finally {
     state.aiSending = false;
+    toast(err.message);
     renderAcademy();
   }
 };
@@ -1571,6 +1760,102 @@ window.copyAiShortCmd = async () => {
   toast("已复制小豆读文件指令");
 };
 
+window.openPromptPreviewModal = (title, promptText) => {
+  openModal(
+    title || "外部 AI 提示词",
+    `<div>
+      <div class="muted" style="margin-bottom:8px;">可直接发送给 ChatGPT / Claude / DeepSeek / Gemini，分析完后把回复里的 JSON 粘贴到「JSON 结论一键导入」。</div>
+      <textarea id="extPromptPreview" rows="12" style="width:100%; font-size:12px; line-height:1.5;">${esc(promptText)}</textarea>
+      <div style="display:flex; gap:8px; margin-top:10px;">
+        <button type="button" class="btn btn-full" onclick="copyPreviewPrompt()">一键复制全部提示词</button>
+      </div>
+    </div>`
+  );
+};
+
+window.copyPreviewPrompt = async () => {
+  const el = document.getElementById("extPromptPreview");
+  if (!el) return;
+  el.select();
+  try {
+    await navigator.clipboard.writeText(el.value);
+    toast("已复制到剪贴板");
+  } catch {
+    document.execCommand("copy");
+    toast("已尝试复制，如未成功请全选文本框复制");
+  }
+};
+
+window.openExternalPromptModal = (presetTopic = "") => {
+  openModal(
+    "生成外部 AI 深度分析提示词",
+    `<form id="extPromptForm">
+      <div class="sec-text" style="margin-bottom:10px;">系统会自动附带你的<b>最新持仓、仓位占比与观察池</b>，并要求外部 AI（ChatGPT / Claude / DeepSeek / Gemini）在回答末尾输出标准 JSON 结论。</div>
+      <div class="form-group">
+        <label>你想让外部 AI 重点分析什么？（可留空自动做全盘体检）</label>
+        <textarea name="topic" rows="3" placeholder="例如：帮我深度研学高股息红利和半导体板块哪个更适合现在定投？或者帮我评估当前 34% 权益仓位是否要调整">${esc(presetTopic)}</textarea>
+      </div>
+      <button type="submit" class="btn btn-full">生成并一键复制提示词</button>
+    </form>`
+  );
+  document.getElementById("extPromptForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const topic = String(new FormData(e.target).get("topic") || "").trim();
+    try {
+      const res = await api(`/api/ai/external-prompt?topic=${encodeURIComponent(topic)}`);
+      try {
+        await navigator.clipboard.writeText(res.prompt);
+        toast("已复制完整外部 AI 提示词（含最新持仓快照与 JSON 模板）");
+      } catch {
+        // Fallback to preview modal if clipboard blocked
+      }
+      openPromptPreviewModal("外部 AI 深度提示词（已包含最新持仓）", res.prompt);
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+};
+
+window.openExternalJsonImport = () => {
+  openModal(
+    "外部 AI JSON 结论一键导入",
+    `<form id="extJsonImportForm">
+      <div class="sec-text" style="margin-bottom:10px;">把外部 AI（ChatGPT / Claude / DeepSeek / Gemini）的<b>完整回复</b>或其中 <code>\`\`\`json ... \`\`\`</code> 代码块直接粘贴进来，系统会自动识别并安全备份后写入（支持研学观察池、技巧卡、成长日记、待核对草稿）。</div>
+      <div class="form-group">
+        <label>粘贴外部 AI 回复或 JSON 内容</label>
+        <textarea name="raw_text" rows="10" required placeholder='直接粘贴完整回复即可，或粘贴 {"watchlist": [...], "knowledge_cards": [...], "learning_log": {...}}'></textarea>
+      </div>
+      <label style="display:flex; align-items:center; gap:6px; font-size:12.5px; margin-bottom:12px;">
+        <input type="checkbox" name="auto_analyze_1y" checked /> 导入研学板块时，自动联网拉取近 1 年回撤与分位体检
+      </label>
+      <button type="submit" class="btn btn-full">解析并安全导入</button>
+    </form>`
+  );
+  document.getElementById("extJsonImportForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const btn = e.target.querySelector("button[type=submit]");
+    btn.disabled = true;
+    btn.textContent = "正在解析并拉取体检数据...";
+    try {
+      const res = await api("/api/ai/import-json", {
+        method: "POST",
+        body: JSON.stringify({
+          raw_text: String(fd.get("raw_text") || ""),
+          auto_analyze_1y: fd.get("auto_analyze_1y") === "on",
+        }),
+      });
+      closeModal();
+      toast(res.summary_text || "导入成功");
+      await refreshAll();
+    } catch (err) {
+      toast(err.message);
+      btn.disabled = false;
+      btn.textContent = "解析并安全导入";
+    }
+  };
+};
+
 window.openNewLog = () => {
   const today = new Date().toISOString().slice(0, 10);
   const stageName = state.dashboard?.summary?.stage?.name || "启蒙试水期";
@@ -1643,35 +1928,83 @@ function renderSettings() {
   document.getElementById("tab-settings").innerHTML = `
     <div class="card">
       <div class="card-header">
-        <h3 class="card-title">${ICONS.spark} 内置 AI 大模型配置</h3>
-        <span class="pill ${st.ai_api_key_configured ? "pill-down" : "pill-up"}">${st.ai_api_key_configured ? "已配置 " + esc(st.ai_api_key_masked) : "未配置 Key"}</span>
+        <h3 class="card-title">${ICONS.spark} 双套 AI 大模型配置与一键切换</h3>
+        <span class="pill ${st.ai_api_key_configured ? "pill-down" : "pill-up"}">${st.ai_api_key_configured ? "当前：" + esc(st.ai_model) : "未配置 Key"}</span>
       </div>
-      <form id="aiConfigForm">
-        <div class="form-row">
-          <div class="form-group"><label>模型引擎</label>
-            <select id="aiProvSel" name="ai_provider" onchange="onAiProviderSwitch()">
-              <option value="gemini" ${st.ai_provider === "gemini" ? "selected" : ""}>Gemini 原生 (推荐·支持识图)</option>
-              <option value="openai" ${st.ai_provider === "openai" ? "selected" : ""}>OpenAI 兼容 (DeepSeek/豆包/千问)</option>
-            </select>
-          </div>
-          <div class="form-group"><label>模型名称</label><input type="text" id="aiModelInp" name="ai_model" value="${esc(st.ai_model)}" /></div>
+      ${(() => {
+        const profs = st.ai_profiles || {};
+        const activeSlot = st.ai_active_slot || "slot1";
+        const editSlot = (state.editingAiSlot === "slot1" || state.editingAiSlot === "slot2") ? state.editingAiSlot : activeSlot;
+        const slotTitle = (sl) => sl === "slot1" ? "方案 1" : "方案 2";
+        const cur = profs[editSlot] || {
+          label: slotTitle(editSlot),
+          provider: st.ai_provider,
+          model: st.ai_model,
+          base_url: st.ai_base_url,
+          proxy_url: st.ai_proxy_url,
+          api_key_configured: st.ai_api_key_configured,
+          api_key_masked: st.ai_api_key_masked,
+        };
+        const slotCards = ["slot1", "slot2"].map((sl) => {
+          const p = profs[sl] || {};
+          const isAct = activeSlot === sl;
+          const isEdit = editSlot === sl;
+          return `<div class="list-item" style="padding:10px; border:1.5px solid ${isAct ? "var(--primary)" : "var(--border)"}; background:${isEdit ? "var(--surface-alt, rgba(0,0,0,0.02))" : "transparent"};">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+              <strong style="font-size:12px;">${esc(p.label || slotTitle(sl))}</strong>
+              ${isAct ? `<span class="pill pill-down" style="font-size:10px;">使用中</span>` : `<button type="button" class="btn btn-xs btn-soft" onclick="switchAiSlot('${sl}')">切到此方案</button>`}
+            </div>
+            <div class="muted" style="font-size:11px; margin-top:4px; word-break:break-all;">${esc(p.model || "未填模型")} · ${p.api_key_configured ? "Key " + esc(p.api_key_masked) : "未填 Key"}</div>
+            <div style="margin-top:6px;">
+              <button type="button" class="btn btn-xs ${isEdit ? "" : "btn-ghost"}" onclick="selectEditAiSlot('${sl}')">${isEdit ? "正在编辑" : "编辑配置"}</button>
+            </div>
+          </div>`;
+        }).join("");
+        return `
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:12px;">${slotCards}</div>
+          <form id="aiConfigForm" data-slot="${editSlot}">
+            <div class="form-group"><label>方案备注名（正在编辑：${slotTitle(editSlot)}）</label><input type="text" name="label" value="${esc(cur.label || "")}" placeholder="例如：DeepSeek Flash" /></div>
+            <div class="form-row">
+              <div class="form-group"><label>模型引擎</label>
+                <select id="aiProvSel" name="ai_provider" onchange="onAiProviderSwitch()">
+                  <option value="gemini" ${cur.provider === "gemini" ? "selected" : ""}>Gemini 原生 (支持识图)</option>
+                  <option value="openai" ${cur.provider === "openai" ? "selected" : ""}>OpenAI 兼容 (DeepSeek/智谱/中转)</option>
+                </select>
+              </div>
+              <div class="form-group"><label>模型名称</label><input type="text" id="aiModelInp" name="ai_model" value="${esc(cur.model || "")}" placeholder="如 deepseek-chat / glm-5.3-flash" /></div>
+            </div>
+            <div class="form-group"><label>API Key（保存在你的私有 VPS 库中；留空保持原 Key 不变）</label><input type="password" name="ai_api_key" placeholder="${cur.api_key_configured ? "已配置 " + esc(cur.api_key_masked) + "，留空不修改" : "粘贴你的 sk-... 或 AIza... 密钥"}" /></div>
+            <div class="form-group"><label>API Base URL</label><input type="text" id="aiBaseInp" name="ai_base_url" value="${esc(cur.base_url || "")}" placeholder="如 https://api.deepseek.com/v1" /></div>
+            <div class="form-row">
+              <div class="form-group"><label>写权限护栏（全局）</label>
+                <select name="ai_write_mode">
+                  <option value="safe" ${st.ai_write_mode === "safe" ? "selected" : ""}>稳妥（识图/记账进草稿箱确认）</option>
+                  <option value="auto" ${st.ai_write_mode === "auto" ? "selected" : ""}>全自动（直接入账+自动备份）</option>
+                </select>
+              </div>
+              <div class="form-group"><label>思考强度档位（全局）</label>
+                <select name="ai_thinking_mode">
+                  <option value="fast" ${st.ai_thinking_mode !== "deep" ? "selected" : ""}>直接回答 · 速度较快</option>
+                  <option value="deep" ${st.ai_thinking_mode === "deep" ? "selected" : ""}>深度思考 · 推理（主动联网搜研报）</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-group"><label>VPS 出口代理（Gemini 填 127.0.0.1:18080；DeepSeek 留空直连）</label><input type="text" id="aiProxyInp" name="ai_proxy_url" value="${esc(cur.proxy_url || "")}" placeholder="直连留空" /></div>
+            <div class="form-row" style="flex-wrap:wrap; gap:8px;">
+              <button type="submit" class="btn">保存并设为当前使用</button>
+              <button type="button" class="btn btn-soft" onclick="saveAiSlotOnly()">仅保存此方案</button>
+              <button type="button" class="btn btn-ghost" onclick="testAiConn()">测试当前 AI 连通</button>
+            </div>
+            <div id="aiTestResult" class="muted hidden" style="margin-top:10px; font-size:12px; line-height:1.6;"></div>
+          </form>
+        `;
+      })()}
+      <div class="divider-top" style="margin-top:12px; padding-top:10px; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+        <div id="aiUsageSummary" class="muted" style="font-size:12px; line-height:1.5;">
+          <strong>累计 Token 用量</strong>：共 <code>${fmtTokens((st.ai_usage || {}).total_tokens)}</code>（输入 ${fmtTokens((st.ai_usage || {}).prompt_tokens)} · 输出 ${fmtTokens((st.ai_usage || {}).completion_tokens)} · ${(st.ai_usage || {}).calls || 0} 次请求）${(st.ai_usage || {}).reset_at ? ` · 自 ${esc(st.ai_usage.reset_at)}` : ""}
         </div>
-        <div class="form-group"><label>API Key（保存在你的私有 VPS 库中；留空保持原 Key 不变）</label><input type="password" name="ai_api_key" placeholder="${st.ai_api_key_configured ? "已配置，留空不修改；输入新 Key 将覆盖" : "粘贴你的 AIza... 或 sk-... 密钥"}" /></div>
-        <div class="form-group"><label>API Base URL</label><input type="text" id="aiBaseInp" name="ai_base_url" value="${esc(st.ai_base_url)}" /></div>
-        <div class="form-row">
-          <div class="form-group"><label>写权限护栏</label>
-            <select name="ai_write_mode">
-              <option value="safe" ${st.ai_write_mode === "safe" ? "selected" : ""}>稳妥（识图/记账进草稿箱确认）</option>
-              <option value="auto" ${st.ai_write_mode === "auto" ? "selected" : ""}>全自动（直接入账+自动备份）</option>
-            </select>
-          </div>
-          <div class="form-group"><label>VPS 出口代理（Gemini 填 127.0.0.1:18080）</label><input type="text" id="aiProxyInp" name="ai_proxy_url" value="${esc(st.ai_proxy_url)}" placeholder="直连留空" /></div>
-        </div>
-        <div class="form-row">
-          <button type="submit" class="btn">保存 AI 配置</button>
-          <button type="button" class="btn btn-soft" onclick="testAiConn()">测试 AI 连通</button>
-        </div>
-      </form>
+        <button type="button" class="btn btn-xs btn-ghost" onclick="resetAiUsage()">清零计数</button>
+      </div>
     </div>
 
     <div class="card">
@@ -1695,6 +2028,9 @@ function renderSettings() {
           <div class="form-group"><label>权益基金总上限 (%)</label><input type="number" name="risk_max_equity_pct" value="${st.risk_max_equity_pct}" /></div>
         </div>
         <div class="form-group"><label>单一细分板块上限 (%)</label><input type="number" name="single_sector_max_pct" value="${st.single_sector_max_pct}" /></div>
+        <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; margin:8px 0 12px;">
+          <input type="checkbox" name="track_cash" ${st.track_cash ? "checked" : ""} /> 纳入闲置现金统计（关闭时只统计已买基金/黄金的「当前在投总市值」，不展示 ¥0.00 现金）
+        </label>
         <div class="form-group"><label>我的投资原则</label><textarea name="investor_goal" rows="2">${esc(st.investor_goal)}</textarea></div>
         <button type="submit" class="btn btn-full">保存纪律参数</button>
       </form>
@@ -1743,23 +2079,44 @@ function renderSettings() {
     </div>
   `;
 
+  const submitAiProfile = async (activate) => {
+    const form = document.getElementById("aiConfigForm");
+    if (!form) return;
+    const slot = form.dataset.slot || "slot1";
+    const fd = new FormData(form);
+    const payload = {
+      label: String(fd.get("label") || "").trim(),
+      provider: fd.get("ai_provider"),
+      model: String(fd.get("ai_model") || "").trim(),
+      base_url: String(fd.get("ai_base_url") || "").trim(),
+      proxy_url: String(fd.get("ai_proxy_url") || "").trim(),
+      ai_write_mode: fd.get("ai_write_mode"),
+      activate,
+    };
+    const thinkMode = fd.get("ai_thinking_mode");
+    const keyVal = (fd.get("ai_api_key") || "").trim();
+    if (keyVal) payload.api_key = keyVal;
+    try {
+      if (thinkMode === "fast" || thinkMode === "deep") {
+        await api("/api/settings", { method: "PUT", body: JSON.stringify({ ai_thinking_mode: thinkMode }) });
+      }
+      const updatedSettings = await api(`/api/ai/profiles/${slot}`, { method: "POST", body: JSON.stringify(payload) });
+      if (state.dashboard) state.dashboard.settings = updatedSettings;
+      if (activate) state.editingAiSlot = slot;
+      form.querySelector('input[name="ai_api_key"]').value = "";
+      toast(activate ? "已保存并切换到此 AI 方案" : "已保存此 AI 方案");
+      renderSettings();
+      if (state.activeTab === "academy" && state.academySub === "chat") renderAcademy();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+
   document.getElementById("aiConfigForm").onsubmit = async (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    const payload = {
-      ai_provider: fd.get("ai_provider"),
-      ai_model: fd.get("ai_model"),
-      ai_base_url: fd.get("ai_base_url"),
-      ai_proxy_url: fd.get("ai_proxy_url"),
-      ai_write_mode: fd.get("ai_write_mode"),
-    };
-    const keyVal = (fd.get("ai_api_key") || "").trim();
-    if (keyVal) payload.ai_api_key = keyVal;
-    await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
-    e.target.querySelector('input[name="ai_api_key"]').value = "";
-    toast("AI 模型配置已保存");
-    await refreshAll();
+    await submitAiProfile(true);
   };
+  window.saveAiSlotOnly = () => submitAiProfile(false);
 
   document.getElementById("settingsForm").onsubmit = async (e) => {
     e.preventDefault();
@@ -1770,6 +2127,7 @@ function renderSettings() {
         monthly_budget: Number(fd.get("monthly_budget")),
         risk_max_equity_pct: Number(fd.get("risk_max_equity_pct")),
         single_sector_max_pct: Number(fd.get("single_sector_max_pct")),
+        track_cash: fd.get("track_cash") === "on",
         investor_goal: fd.get("investor_goal"),
       }),
     });
@@ -1786,25 +2144,171 @@ function renderSettings() {
   };
 }
 
+window.selectEditAiSlot = (slot) => {
+  state.editingAiSlot = slot;
+  renderSettings();
+};
+
+let _aiSlotSwitchSeq = 0;
+let _aiThinkSwitchSeq = 0;
+
+window.setAiThinkingMode = async (mode) => {
+  const st = state.dashboard?.settings;
+  if (!st || (mode !== "fast" && mode !== "deep") || st.ai_thinking_mode === mode) return;
+  const prev = st.ai_thinking_mode;
+  st.ai_thinking_mode = mode;
+  document.querySelectorAll("button[data-ai-think]").forEach((btn) => {
+    btn.classList.toggle("btn-ghost", btn.getAttribute("data-ai-think") !== mode);
+  });
+  const seq = ++_aiThinkSwitchSeq;
+  try {
+    const updated = await api("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ ai_thinking_mode: mode }),
+    });
+    if (seq !== _aiThinkSwitchSeq) return;
+    if (state.dashboard) state.dashboard.settings = updated;
+    toast(mode === "deep" ? "已切换：深度思考·推理（主动联网搜研报）" : "已切换：直接回答·极速模式");
+  } catch (err) {
+    if (seq !== _aiThinkSwitchSeq) return;
+    st.ai_thinking_mode = prev;
+    document.querySelectorAll("button[data-ai-think]").forEach((btn) => {
+      btn.classList.toggle("btn-ghost", btn.getAttribute("data-ai-think") !== prev);
+    });
+    toast(err.message);
+  }
+};
+
+function _syncAiSlotDomFast() {
+  const st = state.dashboard?.settings || {};
+  const activeSlot = st.ai_active_slot || "slot1";
+  const titleEl = document.getElementById("aiChatModelTitle");
+  if (titleEl) {
+    titleEl.innerHTML = `${ICONS.spark} ${esc(st.ai_model || "gemini-2.5-flash")}`;
+  }
+  document.querySelectorAll("button[data-ai-slot]").forEach((btn) => {
+    const sl = btn.getAttribute("data-ai-slot");
+    const isAct = sl === activeSlot;
+    btn.classList.toggle("btn-ghost", !isAct);
+    const label = sl === "slot1" ? "方案1" : "方案2";
+    btn.textContent = label + (isAct ? " ✓" : "");
+  });
+}
+
+window.switchAiSlot = async (slot) => {
+  const st = state.dashboard?.settings;
+  if (!st || st.ai_active_slot === slot) return;
+  const prevSettings = JSON.parse(JSON.stringify(st));
+  const target = (st.ai_profiles || {})[slot];
+  const prevConfigured = !!st.ai_api_key_configured;
+
+  // 1. Optimistic instant UI update (0ms latency, preserves chat input & scroll)
+  state.editingAiSlot = slot;
+  st.ai_active_slot = slot;
+  if (target) {
+    if (target.provider) st.ai_provider = target.provider;
+    if (target.model) st.ai_model = target.model;
+    st.ai_base_url = target.base_url || "";
+    st.ai_proxy_url = target.proxy_url || "";
+    st.ai_api_key_configured = !!target.api_key_configured;
+    st.ai_api_key_masked = target.api_key_masked || "";
+  }
+
+  if (state.activeTab === "settings") {
+    renderSettings();
+  } else if (state.activeTab === "academy" && state.academySub === "chat") {
+    if (prevConfigured !== !!st.ai_api_key_configured) {
+      const inp = document.getElementById("chatInput");
+      const draftVal = inp ? inp.value : "";
+      renderAcademy();
+      const newInp = document.getElementById("chatInput");
+      if (newInp && draftVal) newInp.value = draftVal;
+    } else {
+      _syncAiSlotDomFast();
+    }
+  } else {
+    _syncAiSlotDomFast();
+  }
+
+  const seq = ++_aiSlotSwitchSeq;
+  try {
+    const updatedSettings = await api("/api/ai/profiles/switch", {
+      method: "POST",
+      body: JSON.stringify({ slot }),
+    });
+    if (seq !== _aiSlotSwitchSeq) return;
+    if (state.dashboard) state.dashboard.settings = updatedSettings;
+    if (state.activeTab === "settings") {
+      renderSettings();
+    } else {
+      _syncAiSlotDomFast();
+    }
+    toast(`已切换到 ${updatedSettings.ai_model || slot}`);
+  } catch (err) {
+    if (seq !== _aiSlotSwitchSeq) return;
+    if (state.dashboard) state.dashboard.settings = prevSettings;
+    if (state.activeTab === "settings") renderSettings();
+    else _syncAiSlotDomFast();
+    toast(err.message);
+  }
+};
+
 window.onAiProviderSwitch = () => {
   const p = document.getElementById("aiProvSel").value;
+  const mEl = document.getElementById("aiModelInp");
+  const bEl = document.getElementById("aiBaseInp");
+  const xEl = document.getElementById("aiProxyInp");
+  const curModel = (mEl.value || "").trim();
+  const curBase = (bEl.value || "").trim();
   if (p === "gemini") {
-    document.getElementById("aiModelInp").value = "gemini-2.5-flash";
-    document.getElementById("aiBaseInp").value = "https://generativelanguage.googleapis.com/v1beta";
-    document.getElementById("aiProxyInp").value = "http://127.0.0.1:18080";
+    if (!curModel || curModel === "deepseek-chat") mEl.value = "gemini-2.5-flash";
+    if (!curBase || curBase === "https://api.deepseek.com/v1") bEl.value = "https://generativelanguage.googleapis.com/v1beta";
+    if (!(xEl.value || "").trim()) xEl.value = "http://127.0.0.1:18080";
   } else {
-    document.getElementById("aiModelInp").value = "deepseek-chat";
-    document.getElementById("aiBaseInp").value = "https://api.deepseek.com/v1";
-    document.getElementById("aiProxyInp").value = "";
+    if (!curModel || curModel === "gemini-2.5-flash") mEl.value = "deepseek-chat";
+    if (!curBase || curBase.includes("generativelanguage.googleapis.com")) bEl.value = "https://api.deepseek.com/v1";
+    if ((xEl.value || "").trim() === "http://127.0.0.1:18080") xEl.value = "";
   }
 };
 
 window.testAiConn = async () => {
   toast("正在通过 VPS 测试 AI 连通...");
+  const box = document.getElementById("aiTestResult");
+  if (box) {
+    box.classList.remove("hidden");
+    box.textContent = "正在向当前接口发起探测请求...";
+  }
   try {
     const r = await api("/api/ai/test", { method: "POST" });
-    toast(`AI 连通成功 (${r.model})：${r.reply}`);
-  } catch (err) { toast(err.message); }
+    const actual = r.actual_model || "(接口未返回 model 字段)";
+    const same = r.actual_model && r.actual_model === r.model;
+    toast(`AI 连通成功 · 实际返回：${actual}`);
+    if (box) {
+      const tu = r.usage && r.usage.total_tokens ? ` ｜ 本次探测：<code>${fmtTokens(r.usage.total_tokens)} tok</code> (↑${fmtTokens(r.usage.prompt_tokens)} ↓${fmtTokens(r.usage.completion_tokens)})` : "";
+      box.innerHTML = `<strong>连通成功</strong> · 引擎：<code>${esc(r.provider)}</code>${same ? "（配置与实际一致）" : ""}<br/>配置模型：<code>${esc(r.model)}</code> ｜ 上游实际返回：<code>${esc(actual)}</code><br/>接口地址：<code>${esc(r.base_url || "")}</code> ｜ 回复：${esc(r.reply || "")}${tu}`;
+    }
+    if (r.usage && state.dashboard?.settings?.ai_usage) {
+      const u = state.dashboard.settings.ai_usage;
+      u.prompt_tokens = (u.prompt_tokens || 0) + (r.usage.prompt_tokens || 0);
+      u.completion_tokens = (u.completion_tokens || 0) + (r.usage.completion_tokens || 0);
+      u.total_tokens = (u.total_tokens || 0) + (r.usage.total_tokens || 0);
+      u.calls = (u.calls || 0) + (r.usage.calls || 0);
+      const sumEl = document.getElementById("aiUsageSummary");
+      if (sumEl) {
+        sumEl.innerHTML = `<strong>累计 Token 用量</strong>：共 <code>${fmtTokens(u.total_tokens)}</code>（输入 ${fmtTokens(u.prompt_tokens)} · 输出 ${fmtTokens(u.completion_tokens)} · ${u.calls || 0} 次请求）${u.reset_at ? ` · 自 ${esc(u.reset_at)}` : ""}`;
+      }
+    }
+  } catch (err) {
+    toast(err.message);
+    if (box) box.textContent = `测试失败：${err.message}`;
+  }
+};
+
+window.resetAiUsage = async () => {
+  if (!confirm("确定把本地累计 Token 统计清零吗？（不影响智谱/大模型官方后台账单）")) return;
+  await api("/api/ai/usage/reset", { method: "POST" });
+  toast("Token 累计统计已清零");
+  await refreshAll();
 };
 
 window.saveServerUrl = () => {
@@ -1902,12 +2406,343 @@ document.getElementById("loginForm").onsubmit = async (e) => {
     document.getElementById("loginPassword").value = "";
     showApp();
     await refreshAll();
+    maybeAutoSyncMarket();
   } catch (err) { toast(err.message); }
 };
+
+async function maybeAutoSyncMarket() {
+  try {
+    if (!state.token || !state.holdings?.length) return;
+    const last = Number(localStorage.getItem("wp_last_auto_sync") || "0");
+    if (Date.now() - last < 5 * 60 * 1000) return;
+    localStorage.setItem("wp_last_auto_sync", String(Date.now()));
+    await api("/api/market/sync", { method: "POST" });
+    await refreshAll();
+  } catch (_) {}
+}
 
 document.querySelectorAll(".nav-btn").forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
 document.getElementById("modalClose").onclick = closeModal;
 document.getElementById("modalBackdrop").onclick = (e) => { if (e.target.id === "modalBackdrop") closeModal(); };
+
+window.openAssetBreakdown = (tab = "overview") => {
+  const dash = state.dashboard;
+  if (!dash) return;
+  const s = dash.summary;
+  const total = Math.max(0, Number(s.total_assets || 0));
+  const activeTab = tab === "day" ? "day" : "overview";
+
+  const bucketRows = (s.allocations || [])
+    .map((a) => `<div class="legend-row" style="padding:5px 0;">
+        <span><i class="legend-dot" style="background:${a.color}"></i>${esc(a.label)}</span>
+        <span class="num"><b>${fmtMoney(a.value, true)}</b> · ${a.actual_pct}%</span>
+      </div>`)
+    .join("");
+
+  const sectorRows = (s.sector_exposure || [])
+    .map(
+      (sec) => `<div style="margin-bottom:8px;">
+        <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:3px;">
+          <span><b>${esc(sec.sector)}</b> <span class="muted">(${sec.holdings_count}只)</span></span>
+          <span class="num">${fmtMoney(sec.value, true)} · <b>${sec.pct}%</b></span>
+        </div>
+        <div class="bar-track" style="margin:0; height:6px;"><div class="bar-fill" style="width:${Math.min(100, sec.pct)}%"></div></div>
+      </div>`
+    )
+    .join("");
+
+  const acctRows = (state.accounts || [])
+    .filter((a) => a.total_value > 0 || a.cash_balance > 0)
+    .map((a) => {
+      const pct = total > 0 ? ((a.total_value / total) * 100).toFixed(1) : "0.0";
+      return `<div class="board-mini">
+        <span><b>${esc(a.name)}</b> <span class="muted">(${pct}%)</span></span>
+        <span class="num"><b>${fmtMoney(a.total_value, true)}</b></span>
+      </div>`;
+    })
+    .join("");
+
+  const activeHoldings = (state.holdings || []).filter((h) => h.shares > 0);
+  const holdingRows = activeHoldings
+    .map((h) => {
+      const pct = total > 0 ? ((h.market_value / total) * 100).toFixed(1) : "0.0";
+      const holdTxt =
+        h.holding_days !== null && h.holding_days !== undefined
+          ? h.unit_label === "份"
+            ? Number(h.locked_7d_shares || 0) > 0.01
+              ? ` · 持有${h.holding_days}天(${String(h.next_free_7d_date || "").slice(5)}满7天)`
+              : ` · 持有${h.holding_days}天(已满7天)`
+            : ` · 持有${h.holding_days}天`
+          : "";
+      const subTxt = (h.sub_tags || "").trim() ? ` [${esc(h.sub_tags)}]` : "";
+      return `<div class="sector-rank-row">
+        <div>
+          <div style="font-weight:700; font-size:12.5px;">${esc(h.name)} <span class="muted num">${esc(h.code)}</span></div>
+          <div class="muted" style="font-size:11px;">#${esc(h.sector)}${subTxt} · 占比 ${pct}%${holdTxt}</div>
+        </div>
+        <div style="text-align:right;">
+          <div class="num" style="font-weight:700; font-size:13px;">${fmtMoney(h.market_value, true)}</div>
+          <div class="num ${colorClass(h.unrealized_pnl)}" style="font-size:11px;">累计 ${fmtSigned(h.unrealized_pnl, "", true)} (${fmtSigned(h.unrealized_pnl_pct, "%")})</div>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  const daySorted = [...activeHoldings].sort((a, b) => {
+    const aHas = a.price_is_today || (a.est_day_pnl !== null && a.est_day_pnl !== undefined) ? 1 : 0;
+    const bHas = b.price_is_today || (b.est_day_pnl !== null && b.est_day_pnl !== undefined) ? 1 : 0;
+    if (bHas !== aHas) return bHas - aHas;
+    const aVal = a.price_is_today ? Number(a.day_pnl || 0) : Number(a.est_day_pnl || 0);
+    const bVal = b.price_is_today ? Number(b.day_pnl || 0) : Number(b.est_day_pnl || 0);
+    return Math.abs(bVal) - Math.abs(aVal);
+  });
+  const todayUpdatedCount = daySorted.filter((h) => h.price_is_today).length;
+  const estCount = daySorted.filter((h) => !h.price_is_today && h.est_day_pnl !== null && h.est_day_pnl !== undefined).length;
+  const dayRows = daySorted
+    .map((h) => {
+      const isToday = !!h.price_is_today;
+      const hasEst = !isToday && h.est_day_pct !== null && h.est_day_pct !== undefined;
+      const dPnl = Number(h.day_pnl || 0);
+      const dPct = Number(h.day_pct || 0);
+      const ePnl = Number(h.est_day_pnl || 0);
+      const ePct = Number(h.est_day_pct || 0);
+      const lPnl = Number(h.latest_day_pnl || 0);
+      const lPct = Number(h.latest_day_pct || 0);
+      const updShort = h.price_updated_at ? String(h.price_updated_at).slice(5, 16) : "";
+      const subStatus = isToday
+        ? `<span class="pill pill-down" style="font-size:10px; padding:1px 6px;">今日已确认${updShort ? " · " + esc(updShort) : ""}</span>`
+        : hasEst
+          ? `<span class="pill" style="font-size:10px; padding:1px 6px; background:rgba(59,130,246,0.12); color:#2563eb;">${esc(h.est_source || "盘中估值")}${h.est_updated_at ? " · " + esc(h.est_updated_at) : ""}</span>`
+          : `<span class="muted" style="font-size:10.5px;">待晚间出净值（最近 ${updShort ? esc(updShort) : "上一交易日"}：${fmtSigned(lPnl, "", true)} / ${fmtSigned(lPct, "%")}）</span>`;
+      const rightVal = isToday
+        ? fmtSigned(dPnl, "", true)
+        : hasEst
+          ? fmtSigned(ePnl, "", true)
+          : "¥0.00";
+      const rightPct = isToday
+        ? fmtSigned(dPct, "%")
+        : hasEst
+          ? `${fmtSigned(ePct, "%")}${h.est_price ? " · 估" + Number(h.est_price).toFixed(4) : ""}`
+          : "未出今日净值";
+      const rightCls = isToday ? colorClass(dPnl) : hasEst ? colorClass(ePnl) : "muted";
+      const rightPctCls = isToday ? colorClass(dPct) : hasEst ? colorClass(ePct) : "muted";
+      return `<div class="sector-rank-row">
+        <div style="min-width:0; flex:1; padding-right:8px;">
+          <div style="font-weight:700; font-size:12.5px;">${esc(h.name)} <span class="muted num">${esc(h.code)}</span></div>
+          <div style="margin-top:3px; display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+            <span class="muted" style="font-size:11px;">#${esc(h.sector)} · 市值 ${fmtMoney(h.market_value, true)}</span>
+          </div>
+          <div style="margin-top:3px;">${subStatus}</div>
+        </div>
+        <div style="text-align:right; flex-shrink:0;">
+          <div class="num ${rightCls}" style="font-weight:700; font-size:13.5px;">${rightVal}</div>
+          <div class="num ${rightPctCls}" style="font-size:11px;">${rightPct}</div>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  const overviewBody = `
+    <div style="margin-bottom:14px;">
+      <div class="indices-label"><span>资产大类分布</span><span>权益合计 ${s.equity_ratio}%</span></div>
+      <div class="donut-layout" style="margin-bottom:8px;">
+        ${renderDonutSVG(s.allocations || [])}
+        <div class="donut-legend">${bucketRows}</div>
+      </div>
+    </div>
+
+    <div class="divider-top" style="margin-bottom:14px;">
+      <div class="indices-label"><span>一级分类分布</span><span>共 ${activeHoldings.length} 只</span></div>
+      ${sectorRows || '<div class="muted">暂无持仓板块</div>'}
+    </div>
+
+    ${acctRows ? `<div class="divider-top" style="margin-bottom:14px;">
+      <div class="indices-label"><span>账户分布</span><span>${s.track_cash ? "含现金 " + fmtMoney(s.total_cash, true) : "仅统计在投持仓"}</span></div>
+      <div style="display:flex; flex-direction:column; gap:6px;">${acctRows}</div>
+    </div>` : ""}
+
+    <div class="divider-top" style="margin-bottom:12px;">
+      <div class="indices-label"><span>持仓标的占比 (${activeHoldings.length})</span><span>点击管理持仓</span></div>
+      <div class="sector-rank-list">${holdingRows || '<div class="muted">暂无持仓</div>'}</div>
+    </div>
+  `;
+
+  const dayBody = `
+    <div style="margin-bottom:12px;">
+      <div class="indices-label">
+        <span>各基金 / 黄金今日盈亏分布 (${daySorted.length})</span>
+        <span>官方确认 ${todayUpdatedCount} · 盘中估值 ${estCount}</span>
+      </div>
+      <div class="muted" style="font-size:11.5px; margin-bottom:8px;">联接/指数基金按对应场内 ETF 或指数实时估算，主动基金按十大重仓股加权估算；晚间 20:00–22:00 官方净值公布后将自动切回精确净值。</div>
+      <div class="sector-rank-list">${dayRows || '<div class="muted">暂无持仓</div>'}</div>
+    </div>
+  `;
+
+  const displayDayProfit = s.has_intraday_est ? s.est_day_profit : s.day_profit;
+  openModal(
+    "总资产与分布详情",
+    `<div>
+      <div class="indices-grid cols-4" style="margin-bottom:12px;">
+        <div class="index-tile" style="cursor:pointer; ${activeTab === "overview" ? "border-color:var(--primary);" : ""}" onclick="openAssetBreakdown('overview')"><div class="idx-name">${s.track_cash ? "总资产" : "在投总市值"}</div><div class="idx-price num">${fmtMoney(s.total_assets, true)}</div></div>
+        <div class="index-tile" style="cursor:pointer;" onclick="openAssetBreakdown('overview')"><div class="idx-name">净投入本金</div><div class="idx-price num">${fmtMoney(s.net_principal, true)}</div></div>
+        <div class="index-tile" style="cursor:pointer;" onclick="openAssetBreakdown('overview')"><div class="idx-name">累计盈亏</div><div class="idx-price num ${colorClass(s.total_profit)}">${fmtSigned(s.total_profit, "", true)}</div></div>
+        <div class="index-tile" style="cursor:pointer; ${activeTab === "day" ? "border-color:var(--primary);" : ""}" onclick="openAssetBreakdown('day')"><div class="idx-name">${s.has_intraday_est ? "今日估值" : "今日盈亏"}</div><div class="idx-price num ${colorClass(displayDayProfit)}">${fmtSigned(displayDayProfit, "", true)}</div></div>
+      </div>
+
+      <div class="seg-tabs" style="margin-bottom:12px;">
+        <button type="button" class="seg-btn ${activeTab === "overview" ? "active" : ""}" onclick="openAssetBreakdown('overview')">总资产分布</button>
+        <button type="button" class="seg-btn ${activeTab === "day" ? "active" : ""}" onclick="openAssetBreakdown('day')">今日盈亏分布</button>
+      </div>
+
+      ${activeTab === "day" ? dayBody : overviewBody}
+
+      <button type="button" class="btn btn-full btn-soft" onclick="closeModal(); switchTab('warehouse');">去仓库管理持仓 →</button>
+    </div>`
+  );
+};
+
+window.refreshIndices = async (reopenTab) => {
+  toast("正在刷新指数与行业涨跌...");
+  try {
+    state.indices = await api("/api/market/indices?force=true");
+    renderOverview();
+    if (reopenTab) openMarketDetail(reopenTab);
+  } catch (err) { toast(err.message); }
+};
+
+window.studySectorFromMarket = (sectorName, code) => {
+  closeModal();
+  state.academySub = "chat";
+  switchTab("academy");
+  const prompt = `我想了解【${sectorName}】板块（代表ETF ${code}），请帮我建一张板块研学卡并自动跑近 1 年最大回撤与价格分位排雷`;
+  const box = document.getElementById("chatInput");
+  if (box) box.value = prompt;
+  toast(`已填入【${sectorName}】研学指令，点击发送即可分析`);
+};
+
+window.openMarketDetail = (tab = "indices") => {
+  const d = state.indices || { cn: [], us: [], gold: [], sectors: [], boards_up: [], boards_down: [] };
+  const tileHtml = (items) =>
+    items
+      .map((x) => {
+        const cls = colorClass(x.change_pct);
+        const sign = x.change_pct > 0 ? "+" : "";
+        return `<div class="index-tile" style="cursor:default;">
+          <div class="idx-name">${esc(x.name)} <span class="muted" style="font-size:10px;">${esc(x.symbol)}</span></div>
+          <div class="idx-price num">${Number(x.price).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 3 })}</div>
+          <div class="idx-chg num ${cls}">${sign}${x.change_pct.toFixed(2)}% · ${sign}${x.change.toFixed(2)}</div>
+        </div>`;
+      })
+      .join("");
+
+  const goldHoldings = (state.holdings || []).filter((h) => h.shares > 0 && (h.category === "gold" || h.unit_label === "克"));
+  const goldBody = `
+    <div style="margin-bottom:14px;">
+      <div class="indices-label"><span>实时贵金属（上海金 · 银 · 铂 / 人民币 元/克）</span><span>${esc(d.fetched_at || "")}</span></div>
+      <div class="indices-grid cols-3-fixed">
+        ${(d.gold || [])
+          .map((g) => {
+            const cls = colorClass(g.change_pct);
+            const sign = g.change_pct > 0 ? "+" : "";
+            const dec = g.price < 50 ? 3 : 2;
+            return `<div class="index-tile gold-tile" style="cursor:default;">
+              <div class="idx-name">${esc(g.name)} <span class="muted" style="font-size:10px;">${esc(g.symbol)}</span></div>
+              <div class="idx-price num">${Number(g.price).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec })} <span class="muted" style="font-size:10px;">${esc(g.unit || "")}</span></div>
+              <div class="idx-chg num ${cls}">${sign}${g.change_pct.toFixed(2)}% · ${sign}${g.change.toFixed(dec)}</div>
+              <div class="muted" style="font-size:10px; margin-top:2px;">${esc(g.updated_at || "")}</div>
+            </div>`;
+          })
+          .join("") || '<div class="muted">暂无实时行情</div>'}
+      </div>
+    </div>
+    ${goldHoldings.length ? `<div class="divider-top" style="margin-bottom:12px;">
+      <div class="indices-label"><span>我的黄金持仓（按 Au99.99 实时克价同步）</span><span>不含平台点差</span></div>
+      <div class="sector-rank-list">
+        ${goldHoldings
+          .map(
+            (h) => `<div class="sector-rank-row">
+              <div>
+                <div style="font-weight:700; font-size:13px;">${esc(h.name)} <span class="muted">${Number(h.shares).toFixed(2)}${esc(h.unit_label)}</span></div>
+                <div class="muted" style="font-size:11px;">成本 ${Number(h.avg_cost).toFixed(2)} · 现价 ${Number(h.current_price).toFixed(2)} 元/克</div>
+              </div>
+              <div style="text-align:right;">
+                <div class="num" style="font-weight:700;">${fmtMoney(h.market_value, true)}</div>
+                <div class="num ${colorClass(h.unrealized_pnl)}" style="font-size:11px;">浮盈 ${fmtSigned(h.unrealized_pnl, "", true)} · 今日 ${fmtSigned(h.day_pnl, "", true)}</div>
+              </div>
+            </div>`
+          )
+          .join("")}
+      </div>
+    </div>` : ""}
+  `;
+
+  const indicesBody = `
+    <div style="margin-bottom:14px;">
+      <div class="indices-label"><span>A股全部核心指数 (${(d.cn || []).length})</span><span>${esc(d.cn?.[0]?.updated_at || "")}</span></div>
+      <div class="indices-grid cols-3">${tileHtml(d.cn || [])}</div>
+    </div>
+    <div>
+      <div class="indices-label"><span>美股核心指数 (${(d.us || []).length})</span><span>${esc(d.us?.[0]?.updated_at || "")}</span></div>
+      <div class="indices-grid cols-4">${tileHtml(d.us || [])}</div>
+    </div>
+  `;
+
+  const sectorRows = (d.sectors || [])
+    .map((sec) => {
+      const cls = colorClass(sec.change_pct);
+      const sign = sec.change_pct > 0 ? "+" : "";
+      return `<div class="sector-rank-row">
+        <div>
+          <div style="font-weight:700; font-size:13px;">${esc(sec.name)} <span class="muted" style="font-weight:500;">(${esc(sec.etf_name)} ${esc(sec.symbol)})</span></div>
+          <div class="muted" style="font-size:11px;">更新 ${esc(sec.updated_at || "")}</div>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <span class="num ${cls}" style="font-weight:700; font-size:13.5px;">${sign}${sec.change_pct.toFixed(2)}%</span>
+          <button type="button" class="btn btn-xs btn-soft" onclick="studySectorFromMarket('${esc(sec.name)}','${esc(sec.symbol)}')">研学</button>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  const renderBoards = (arr) =>
+    (arr || [])
+      .map((b) => {
+        const cls = colorClass(b.change_pct);
+        const sign = b.change_pct > 0 ? "+" : "";
+        return `<div class="board-mini"><span>${esc(b.name)}</span><span class="num ${cls}" style="font-weight:700;">${sign}${b.change_pct.toFixed(2)}%</span></div>`;
+      })
+      .join("");
+
+  const sectorsBody = `
+    <div style="margin-bottom:14px;">
+      <div class="indices-label"><span>12 大基金行业赛道实时涨跌（按涨幅排序）</span><span>${esc(d.fetched_at || "")}</span></div>
+      <div class="sector-rank-list">${sectorRows || '<div class="muted">暂无赛道行情</div>'}</div>
+    </div>
+    ${d.boards_up?.length || d.boards_down?.length ? `
+    <div class="divider-top">
+      <div class="indices-label"><span>今日 A 股领涨行业</span><span>领跌行业</span></div>
+      <div class="board-split">
+        <div style="display:flex; flex-direction:column; gap:6px;">${renderBoards(d.boards_up)}</div>
+        <div style="display:flex; flex-direction:column; gap:6px;">${renderBoards(d.boards_down)}</div>
+      </div>
+    </div>` : ""}
+  `;
+
+  openModal(
+    "金银铂 · A股 · 美股 · 行业全景",
+    `<div>
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:12px;">
+        <div class="seg-tabs" style="margin-bottom:0; flex:1;">
+          <button type="button" class="seg-btn ${tab === "gold" ? "active" : ""}" onclick="openMarketDetail('gold')">金银铂</button>
+          <button type="button" class="seg-btn ${tab === "indices" ? "active" : ""}" onclick="openMarketDetail('indices')">全部指数 (${(d.cn || []).length + (d.us || []).length})</button>
+          <button type="button" class="seg-btn ${tab === "sectors" ? "active" : ""}" onclick="openMarketDetail('sectors')">行业涨跌 (${(d.sectors || []).length})</button>
+        </div>
+        <button type="button" class="btn btn-xs btn-ghost" onclick="refreshIndices('${tab}')">刷新</button>
+      </div>
+      ${tab === "gold" ? goldBody : tab === "sectors" ? sectorsBody : indicesBody}
+    </div>`
+  );
+};
 
 document.getElementById("btnSyncMarket").onclick = async () => {
   const btn = document.getElementById("btnSyncMarket");
@@ -1929,6 +2764,9 @@ applyTheme();
   document.getElementById("loginServerUrl").value = state.serverUrl;
   if (!state.token) { showLock(); return; }
   showApp();
-  try { await refreshAll(); }
+  try {
+    await refreshAll();
+    maybeAutoSyncMarket();
+  }
   catch (_) { showLock(); }
 })();

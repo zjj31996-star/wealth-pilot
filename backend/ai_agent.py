@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -12,11 +14,15 @@ from .analytics import (
 )
 from .db import (
     append_ai_message,
+    clean_asset_name,
+    create_ai_job,
     create_db_backup,
     create_draft,
     create_knowledge_card,
     create_or_get_holding,
     create_watchlist_item,
+    finish_ai_job,
+    get_ai_jobs_status,
     get_or_create_account_by_name,
     get_setting,
     list_accounts,
@@ -27,11 +33,12 @@ from .db import (
     list_knowledge_cards,
     list_transactions,
     list_watchlist,
+    record_ai_usage,
     record_transaction,
     update_holding_meta,
     update_watchlist_item,
 )
-from .market import fetch_1y_risk_stats, sync_all_prices
+from .market import fetch_1y_risk_stats, lookup_quote, search_financial_news, sync_all_prices
 
 SYSTEM_PROMPT = """你是 WealthPilot（个人理财成长仓库）的内置 AI 理财教练与数据管家。
 用户的核心目标：不买个股，聚焦国内四大类资产（现金与稳健固收 cash_fixed、宽基与稳健指数 broad_index、行业与主题基金 sector_theme、黄金避险 gold），一边学习理财知识与技巧，一边按纪律逐步加大投入。
@@ -40,7 +47,8 @@ SYSTEM_PROMPT = """你是 WealthPilot（个人理财成长仓库）的内置 AI 
 1. 涉及用户持仓、账户、收益、板块占比、观察池时，必须先调用 `get_portfolio_overview` 读取真实数据，绝不凭空编造数字。
 2. 当用户发来支付宝/天天基金/券商/招行交易或持仓截图，或口头让你记一笔账时：
    - 稳妥模式下优先调用 `create_transaction_drafts` 写入「待核对草稿箱」，让用户核对小数点后一键确认入账；
-   - 如果用户明确说“直接帮我入账”或“直接改好持仓份额/金价”，则调用 `edit_holding` 或 `record_official_transaction`（系统会自动先做数据库快照备份）。
+   - 如果用户明确说“直接帮我入账”或“直接改好持仓份额/金价”，则调用 `edit_holding` 或 `record_official_transaction`（系统会自动先做数据库快照备份）；
+   - **记账数据校对与纯净原则**：导入已有持仓时，`amount` 必须填**投入本金成本（份额 × 成本单价）**而不是当前市值；`category="sector_theme"` 必须填对应具体细分行业（如 `PCB/算力电子`、`能源`、`医药健康`），创业板/科创50/科创100 等双创宽基必须归入 `成长宽基(双创)`，大盘蓝筹才归入 `大盘宽基`；若截图未显示6位基金代码，必须先用 `lookup_fund_quote` 核对代码对应的官方名称；**严禁在 `thesis` 或 `reason` 备注中写入动态的“当前市值”或“AI导入”等系统元数据**（除非用户主动说明理由，否则留空）；当日 15:00 前新申购尚未确认份额的场外基金，请用最新净值反算预估份额并注明待 T+1 校准。
 3. 授人以渔：用户不了解某个新板块（如能源、PCB、有色等）时，不要直接喊单买基金，而是调用 `add_sector_watchlist` 为其建立《板块研学卡》（讲清产业链、周期属性、2~3个观察硬指标、主要风险，并自动触发近1年最大回撤与分位排雷）。
 4. 当用户想要学习新知识/技巧，或你在体检中发现用户存在明显短板（如追高心态、集中度偏高）时，可调用 `push_knowledge_card` 往「技巧成长学院」推送一张 3 分钟实战技巧卡。
 5. 回复简洁、结构清晰、有温度，使用中文，标注关键风险提示（不构成收益承诺）。"""
@@ -97,6 +105,7 @@ TOOL_SCHEMAS = [
                 "avg_cost": {"type": "number"},
                 "current_price": {"type": "number"},
                 "sector": {"type": "string"},
+                "sub_tags": {"type": "string", "description": "二级属性标签，如 偏半导体、主动混合（可空）"},
                 "thesis": {"type": "string"},
                 "stop_profit_pct": {"type": "number"},
                 "stop_loss_pct": {"type": "number"},
@@ -178,15 +187,93 @@ TOOL_SCHEMAS = [
         },
     },
     {
+        "name": "lookup_fund_quote",
+        "description": "根据6位基金或ETF代码查询官方名称、最新净值/现价与更新日期，用于入账或建草稿前核对代码是否正确。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "6位基金或ETF代码"},
+                "market": {"type": "string", "enum": ["auto", "cn_fund", "cn_etf"]},
+            },
+            "required": ["code"],
+        },
+    },
+    {
         "name": "sync_market_prices",
         "description": "立刻刷新仓库中全部国内 ETF 与场外基金的最新行情/净值并更新今日快照。",
         "parameters": {"type": "object", "properties": {}, "required": []},
     },
+    {
+        "name": "web_search",
+        "description": "联网搜索最新的财经新闻、行业研报摘要、宏观政策、基金/黄金市场动态（东方财富资讯研报+Bing财经新闻）。当用户询问市场涨跌原因、最新政策、行业景气度或需要最新研报依据时调用。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "简洁中文搜索关键词，如 '半导体 行业研报'、'上海金 走势 美联储'、'科创50 估值'"},
+                "limit": {"type": "integer", "description": "返回条数，默认5，最多8"},
+            },
+            "required": ["query"],
+        },
+    },
 ]
+
+
+def _normalize_sector(category: str, sector: str) -> str:
+    sec = (sector or "").strip()
+    if category == "sector_theme" and sec in ("", "宽基大盘", "现金固收"):
+        return "其他主题"
+    if category == "gold" and not sec:
+        return "黄金贵金属"
+    if category == "cash_fixed" and not sec:
+        return "现金固收"
+    if category == "broad_index" and not sec:
+        return "宽基大盘"
+    return sec or "其他主题"
+
+
+def _check_code_name_mismatch(code: str, holding_name: str, market: str) -> Optional[str]:
+    clean = "".join(ch for ch in (code or "") if ch.isdigit())
+    if len(clean) != 6 or market == "manual":
+        return None
+    q = lookup_quote(clean, market or "auto")
+    if not q or not q.get("name"):
+        return f"代码 {clean} 未查到官方行情，请核对代码是否有误"
+    official = q["name"]
+    h_name = (holding_name or "").strip()
+    # Check if at least 2 meaningful CJK chars overlap
+    overlap = sum(1 for ch in set(h_name) if "\u4e00" <= ch <= "\u9fff" and ch in official)
+    if h_name and overlap < 2:
+        return f"代码 {clean} 官方名称为【{official}】，与填写的【{h_name}】不匹配，请立即核对修正"
+    return None
+
+
+def _thinking_mode_directive(thinking_mode: str) -> str:
+    if thinking_mode == "deep":
+        return (
+            "\n【当前思考档位：深度思考·推理模式】\n"
+            "请勿给出敷衍或模板化回答，务必按严谨逻辑层层推演：\n"
+            "1. 如涉及市场动态、板块景气度、政策或研报依据，请主动调用 `web_search` 检索最新资讯，并结合 `get_portfolio_overview` 的真实持仓数据作答；\n"
+            "2. 从【宏观/周期位置】→【与用户现有持仓的重叠度/集中度】→【最坏回撤与风险情景】→【可落地的分批/定投纪律】四个维度展开分析；\n"
+            "3. 明确指出潜在盲区与反追高提示，给出有依据的结论。"
+        )
+    return (
+        "\n【当前思考档位：直接回答·极速模式】\n"
+        "请直接给出清晰结论与重点操作建议，语言精炼、直奔主题，减少冗长铺垫；仅在确实需要查实时数据或最新新闻时调用必要工具。"
+    )
 
 
 def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Execute one local backend tool safely. Returns (result_for_llm, ui_event_badge)."""
+    if name == "web_search":
+        q = str(args.get("query") or "").strip()
+        lim = int(args.get("limit") or 5)
+        res = search_financial_news(q, limit=lim)
+        cnt = res.get("count", 0)
+        return (
+            res,
+            {"tool": name, "label": f"联网搜索「{q}」({cnt}条)", "kind": "info"},
+        )
+
     if name == "get_portfolio_overview":
         res = {
             "summary": compute_portfolio_summary(),
@@ -203,12 +290,21 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict
     if name == "create_transaction_drafts":
         items = args.get("items") or []
         created = []
+        warnings = []
         for item in items:
             item.setdefault("source", "AI助手识图/解析")
             item.setdefault("trade_date", date.today().isoformat())
+            cat = item.get("category") or "broad_index"
+            item["sector"] = _normalize_sector(cat, item.get("sector") or "")
+            warn = _check_code_name_mismatch(item.get("holding_code") or "", item.get("holding_name") or "", item.get("market") or "cn_fund")
+            if warn:
+                warnings.append(warn)
             created.append(create_draft(item))
+        res_obj: Dict[str, Any] = {"created_count": len(created), "drafts": created}
+        if warnings:
+            res_obj["warnings"] = warnings
         return (
-            {"created_count": len(created), "drafts": created},
+            res_obj,
             {"tool": name, "label": f"已写入 {len(created)} 笔到待核对草稿箱", "kind": "draft", "action": "go_drafts"},
         )
 
@@ -220,6 +316,7 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict
             avg_cost=args.get("avg_cost"),
             current_price=args.get("current_price"),
             sector=args.get("sector"),
+            sub_tags=args.get("sub_tags"),
             thesis=args.get("thesis"),
             stop_profit_pct=args.get("stop_profit_pct"),
             stop_loss_pct=args.get("stop_loss_pct"),
@@ -237,12 +334,18 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict
         holding_id = None
         if args["action"] in ("buy", "sell"):
             code = (args.get("holding_code") or args.get("holding_name") or "FUND").strip().upper()
+            mkt = args.get("market") or "cn_fund"
+            h_name = args.get("holding_name") or code
+            mismatch = _check_code_name_mismatch(code, h_name, mkt)
+            if mismatch:
+                raise ValueError(mismatch)
+            cat = args.get("category") or "broad_index"
             h = create_or_get_holding(
                 code=code,
-                name=args.get("holding_name") or code,
-                category=args.get("category") or "broad_index",
-                sector=args.get("sector") or "宽基大盘",
-                market=args.get("market") or "cn_fund",
+                name=h_name,
+                category=cat,
+                sector=_normalize_sector(cat, args.get("sector") or ""),
+                market=mkt,
                 account_id=acc_id,
                 unit_label=args.get("unit_label") or "份",
                 current_price=float(args.get("price") or 0),
@@ -259,8 +362,9 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict
             price=float(args.get("price") or 0),
             fee=float(args.get("fee") or 0),
             as_new_principal=bool(args.get("as_new_principal", True)),
-            reason=args.get("reason") or "AI 助手直接入账",
+            reason=(args.get("reason") or "").strip(),
             emotion=args.get("emotion") or "calm",
+            import_source="ai_direct",
         )
         record_today_snapshot()
         export_ai_analysis_bundle()
@@ -270,11 +374,18 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict
         )
 
     if name == "add_sector_watchlist":
+        wl_code = (args.get("code") or "").strip().upper()
+        wl_mkt = args.get("market") or "cn_etf"
+        wl_name = clean_asset_name(args["name"], wl_code)
+        if wl_code and wl_mkt != "manual":
+            q_info = lookup_quote(wl_code, wl_mkt)
+            if q_info and q_info.get("name"):
+                wl_name = clean_asset_name(str(q_info["name"]), wl_code)
         item = create_watchlist_item(
             {
                 "sector": args["sector"],
-                "code": args.get("code") or "",
-                "name": args["name"],
+                "code": wl_code,
+                "name": wl_name,
                 "category": "sector_theme",
                 "market": args.get("market") or "cn_etf",
                 "cycle_type": args.get("cycle_type") or "成长景气",
@@ -318,6 +429,12 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict
         res = simulate_incremental_rebalance(float(args["new_cash"]))
         return res, {"tool": name, "label": f"已测算 ¥{float(args['new_cash']):.0f} 增量再平衡", "kind": "info"}
 
+    if name == "lookup_fund_quote":
+        q = lookup_quote(args["code"], args.get("market") or "auto")
+        if not q:
+            return {"found": False, "code": args["code"]}, {"tool": name, "label": f"未查到 {args['code']} 行情", "kind": "error"}
+        return {"found": True, "quote": q}, {"tool": name, "label": f"已核对 {q['code']} · {q['name']}", "kind": "info"}
+
     if name == "sync_market_prices":
         res = sync_all_prices()
         record_today_snapshot()
@@ -334,12 +451,53 @@ def _make_httpx_client() -> httpx.Client:
     return httpx.Client(**kwargs)
 
 
+_JOB_LOCK = threading.Lock()
+_ACTIVE_JOBS: Dict[str, Dict[str, Any]] = {}
+_LAST_JOB_ERROR: str = ""
+
+
+def _new_usage_acc(model: str) -> Dict[str, Any]:
+    return {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "calls": 0,
+        "model": model,
+    }
+
+
+def _extract_usage(data: Dict[str, Any], provider: str) -> Dict[str, int]:
+    """Extract normalized token counts from OpenAI-compatible or Gemini responses."""
+    if provider == "gemini":
+        u = data.get("usageMetadata") or {}
+        prompt_t = int(u.get("promptTokenCount") or 0)
+        comp_t = int(u.get("candidatesTokenCount") or 0)
+        total_t = int(u.get("totalTokenCount") or (prompt_t + comp_t))
+        return {"prompt_tokens": prompt_t, "completion_tokens": comp_t, "total_tokens": total_t}
+    u = data.get("usage") or {}
+    prompt_t = int(u.get("prompt_tokens") or 0)
+    comp_t = int(u.get("completion_tokens") or 0)
+    total_t = int(u.get("total_tokens") or (prompt_t + comp_t))
+    return {"prompt_tokens": prompt_t, "completion_tokens": comp_t, "total_tokens": total_t}
+
+
+def _merge_usage(acc: Dict[str, Any], data: Dict[str, Any], provider: str) -> None:
+    step = _extract_usage(data, provider)
+    acc["prompt_tokens"] += step["prompt_tokens"]
+    acc["completion_tokens"] += step["completion_tokens"]
+    acc["total_tokens"] += step["total_tokens"]
+    acc["calls"] += 1
+    actual = str(data.get("modelVersion" if provider == "gemini" else "model") or "").strip()
+    if actual:
+        acc["model"] = actual
+
+
 def _call_gemini_chat(
     user_text: str,
     image_base64: Optional[str],
     image_mime: str,
     history: List[Dict[str, Any]],
-) -> Tuple[str, List[Dict[str, Any]]]:
+) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
     api_key = get_setting("ai_api_key", "").strip()
     model = get_setting("ai_model", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
     base_url = get_setting("ai_base_url", "https://generativelanguage.googleapis.com/v1beta").strip().rstrip("/")
@@ -358,22 +516,33 @@ def _call_gemini_chat(
     contents.append({"role": "user", "parts": user_parts})
 
     tool_events: List[Dict[str, Any]] = []
+    usage_acc = _new_usage_acc(model)
     write_mode = get_setting("ai_write_mode", "safe")
-    sys_text = SYSTEM_PROMPT + f"\n当前写权限模式：{'稳妥模式（识图/记账优先进草稿箱）' if write_mode == 'safe' else '全自动模式（可直接记账，写前自动备份）'}。"
+    thinking_mode = get_setting("ai_thinking_mode", "fast")
+    if thinking_mode not in ("fast", "deep"):
+        thinking_mode = "fast"
+    sys_text = (
+        SYSTEM_PROMPT
+        + f"\n当前写权限模式：{'稳妥模式（识图/记账优先进草稿箱）' if write_mode == 'safe' else '全自动模式（可直接记账，写前自动备份）'}。"
+        + _thinking_mode_directive(thinking_mode)
+    )
+    max_rounds = 7 if thinking_mode == "deep" else 5
+    temp = 0.4 if thinking_mode == "deep" else 0.3
 
     with _make_httpx_client() as client:
-        for _ in range(5):
+        for _ in range(max_rounds):
             payload = {
                 "system_instruction": {"parts": [{"text": sys_text}]},
                 "contents": contents,
                 "tools": [{"function_declarations": TOOL_SCHEMAS}],
-                "generationConfig": {"temperature": 0.35},
+                "generationConfig": {"temperature": temp},
             }
             resp = client.post(url, json=payload)
             if resp.status_code != 200:
                 detail = resp.text[:300]
                 raise RuntimeError(f"Gemini API 返回 {resp.status_code}: {detail}")
             data = resp.json()
+            _merge_usage(usage_acc, data, "gemini")
             candidates = data.get("candidates") or []
             if not candidates:
                 raise RuntimeError("Gemini 未返回有效内容，请检查提示词或配额")
@@ -384,7 +553,7 @@ def _call_gemini_chat(
             fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
             if not fn_calls:
                 text_reply = "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
-                return text_reply or "已完成操作。", tool_events
+                return text_reply or "已完成操作。", tool_events, usage_acc
 
             fn_resp_parts = []
             for fc in fn_calls:
@@ -401,7 +570,7 @@ def _call_gemini_chat(
                 )
             contents.append({"role": "user", "parts": fn_resp_parts})
 
-    return "工具调用步骤已达上限，请刷新页面确认最新数据。", tool_events
+    return "工具调用步骤已达上限，请刷新页面确认最新数据。", tool_events, usage_acc
 
 
 def _call_openai_chat(
@@ -409,14 +578,21 @@ def _call_openai_chat(
     image_base64: Optional[str],
     image_mime: str,
     history: List[Dict[str, Any]],
-) -> Tuple[str, List[Dict[str, Any]]]:
+) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
     api_key = get_setting("ai_api_key", "").strip()
     model = get_setting("ai_model", "deepseek-chat").strip() or "deepseek-chat"
     base_url = get_setting("ai_base_url", "https://api.deepseek.com/v1").strip().rstrip("/")
     url = f"{base_url}/chat/completions"
 
     write_mode = get_setting("ai_write_mode", "safe")
-    sys_text = SYSTEM_PROMPT + f"\n当前写权限模式：{'稳妥模式' if write_mode == 'safe' else '全自动模式'}。"
+    thinking_mode = get_setting("ai_thinking_mode", "fast")
+    if thinking_mode not in ("fast", "deep"):
+        thinking_mode = "fast"
+    sys_text = (
+        SYSTEM_PROMPT
+        + f"\n当前写权限模式：{'稳妥模式' if write_mode == 'safe' else '全自动模式'}。"
+        + _thinking_mode_directive(thinking_mode)
+    )
     messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_text}]
     for msg in history[-10:]:
         messages.append({"role": msg["role"], "content": msg["content"]})
@@ -437,17 +613,30 @@ def _call_openai_chat(
     openai_tools = [{"type": "function", "function": t} for t in TOOL_SCHEMAS]
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     tool_events: List[Dict[str, Any]] = []
+    usage_acc = _new_usage_acc(model)
+
+    max_rounds = 7 if thinking_mode == "deep" else 5
+    temp = 0.4 if thinking_mode == "deep" else 0.3
 
     with _make_httpx_client() as client:
-        for _ in range(5):
-            payload = {"model": model, "messages": messages, "tools": openai_tools, "temperature": 0.35}
+        for _ in range(max_rounds):
+            payload: Dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "tools": openai_tools,
+                "temperature": temp,
+            }
+            if "open.bigmodel.cn" in base_url.lower() and model.lower().startswith("glm-5"):
+                payload["reasoning_effort"] = "high" if thinking_mode == "deep" else "low"
             resp = client.post(url, headers=headers, json=payload)
             if resp.status_code != 200:
                 raise RuntimeError(f"AI 接口返回 {resp.status_code}: {resp.text[:300]}")
-            msg = resp.json()["choices"][0]["message"]
+            data = resp.json()
+            _merge_usage(usage_acc, data, "openai")
+            msg = data["choices"][0]["message"]
             tcalls = msg.get("tool_calls") or []
             if not tcalls:
-                return (msg.get("content") or "已完成操作。").strip(), tool_events
+                return (msg.get("content") or "已完成操作。").strip(), tool_events, usage_acc
             messages.append(
                 {
                     "role": "assistant",
@@ -471,7 +660,94 @@ def _call_openai_chat(
                         "content": json.dumps(tool_res, ensure_ascii=False),
                     }
                 )
-    return "工具调用步骤已达上限，请刷新页面确认最新数据。", tool_events
+    return "工具调用步骤已达上限，请刷新页面确认最新数据。", tool_events, usage_acc
+
+
+def _run_ai_job(
+    job_id: str,
+    provider: str,
+    user_display: str,
+    clean_b64: Optional[str],
+    image_mime: str,
+    history: List[Dict[str, Any]],
+) -> None:
+    global _LAST_JOB_ERROR
+    try:
+        if provider == "openai":
+            reply_text, tool_events, usage = _call_openai_chat(user_display, clean_b64, image_mime, history)
+        else:
+            reply_text, tool_events, usage = _call_gemini_chat(user_display, clean_b64, image_mime, history)
+
+        record_ai_usage(usage, is_turn=True)
+        append_ai_message(
+            "assistant",
+            reply_text,
+            has_image=False,
+            tool_events_json=json.dumps(tool_events, ensure_ascii=False),
+            usage_json=json.dumps(usage, ensure_ascii=False),
+        )
+        finish_ai_job(job_id, status="done", error="")
+        with _JOB_LOCK:
+            _LAST_JOB_ERROR = ""
+    except Exception as exc:
+        err_msg = str(exc)
+        finish_ai_job(job_id, status="failed", error=err_msg)
+        with _JOB_LOCK:
+            _LAST_JOB_ERROR = err_msg
+        append_ai_message(
+            "assistant",
+            f"⚠️ 云端处理未完成：{err_msg}",
+            has_image=False,
+        )
+    finally:
+        with _JOB_LOCK:
+            _ACTIVE_JOBS.pop(job_id, None)
+
+
+def get_ai_job_status() -> Dict[str, Any]:
+    db_st = get_ai_jobs_status()
+    with _JOB_LOCK:
+        in_mem = bool(_ACTIVE_JOBS)
+        return {
+            "processing": in_mem or db_st["processing"],
+            "active_count": max(len(_ACTIVE_JOBS), db_st["active_count"]),
+            "last_error": _LAST_JOB_ERROR or db_st["last_error"],
+        }
+
+
+def start_ai_chat_job(
+    message: str,
+    image_base64: Optional[str] = None,
+    image_mime: str = "image/jpeg",
+) -> Dict[str, Any]:
+    api_key = get_setting("ai_api_key", "").strip()
+    if not api_key:
+        raise ValueError("尚未配置 AI API Key，请先前往「我的 → AI 模型配置」填入您的 Gemini 或其他大模型 Key")
+
+    provider = get_setting("ai_provider", "gemini").strip()
+    history = list_ai_messages(limit=12)
+
+    user_display = message.strip() or ("已发送一张理财截图，请帮我识别处理" if image_base64 else "")
+    if not user_display:
+        raise ValueError("请输入消息或上传截图")
+
+    clean_b64 = None
+    if image_base64:
+        clean_b64 = image_base64.split(",", 1)[1] if "," in image_base64 else image_base64
+
+    saved_user = append_ai_message("user", user_display, has_image=bool(clean_b64))
+    job_id = f"job_{int(time.time() * 1000)}_{saved_user['id']}"
+    create_ai_job(job_id, saved_user["id"])
+    with _JOB_LOCK:
+        _ACTIVE_JOBS[job_id] = {"started_at": time.time(), "user_msg_id": saved_user["id"]}
+
+    t = threading.Thread(
+        target=_run_ai_job,
+        args=(job_id, provider, user_display, clean_b64, image_mime, history),
+        daemon=True,
+    )
+    t.start()
+    return {"status": "processing", "job_id": job_id, "message": saved_user}
 
 
 def handle_ai_chat(
@@ -498,17 +774,19 @@ def handle_ai_chat(
     append_ai_message("user", user_display, has_image=bool(clean_b64))
 
     if provider == "openai":
-        reply_text, tool_events = _call_openai_chat(user_display, clean_b64, image_mime, history)
+        reply_text, tool_events, usage = _call_openai_chat(user_display, clean_b64, image_mime, history)
     else:
-        reply_text, tool_events = _call_gemini_chat(user_display, clean_b64, image_mime, history)
+        reply_text, tool_events, usage = _call_gemini_chat(user_display, clean_b64, image_mime, history)
 
+    record_ai_usage(usage, is_turn=True)
     saved = append_ai_message(
         "assistant",
         reply_text,
         has_image=False,
         tool_events_json=json.dumps(tool_events, ensure_ascii=False),
+        usage_json=json.dumps(usage, ensure_ascii=False),
     )
-    return {"message": saved, "tool_events": tool_events}
+    return {"message": saved, "tool_events": tool_events, "usage": usage}
 
 
 def test_ai_connection() -> Dict[str, Any]:
@@ -518,6 +796,7 @@ def test_ai_connection() -> Dict[str, Any]:
     provider = get_setting("ai_provider", "gemini").strip()
     model = get_setting("ai_model", "gemini-2.5-flash").strip()
     base_url = get_setting("ai_base_url", "").strip().rstrip("/")
+    usage_acc = _new_usage_acc(model)
     with _make_httpx_client() as client:
         if provider == "openai":
             r = client.post(
@@ -527,9 +806,21 @@ def test_ai_connection() -> Dict[str, Any]:
             )
             if r.status_code != 200:
                 raise RuntimeError(f"连接失败 ({r.status_code}): {r.text[:200]}")
-            msg = r.json()["choices"][0]["message"]
+            data = r.json()
+            _merge_usage(usage_acc, data, "openai")
+            record_ai_usage(usage_acc, is_turn=False)
+            msg = data["choices"][0]["message"]
             txt = (msg.get("content") or msg.get("reasoning_content") or "OK").strip()
-            return {"ok": True, "provider": provider, "model": model, "reply": txt[:40]}
+            actual_model = str(data.get("model") or "").strip()
+            return {
+                "ok": True,
+                "provider": provider,
+                "model": model,
+                "actual_model": actual_model,
+                "base_url": base_url,
+                "reply": txt[:40],
+                "usage": usage_acc,
+            }
         else:
             r = client.post(
                 f"{base_url}/models/{model}:generateContent?key={api_key}",
@@ -537,5 +828,17 @@ def test_ai_connection() -> Dict[str, Any]:
             )
             if r.status_code != 200:
                 raise RuntimeError(f"Gemini 连接失败 ({r.status_code}): {r.text[:220]}")
-            txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            return {"ok": True, "provider": provider, "model": model, "reply": txt.strip()}
+            data = r.json()
+            _merge_usage(usage_acc, data, "gemini")
+            record_ai_usage(usage_acc, is_turn=False)
+            txt = data["candidates"][0]["content"]["parts"][0].get("text", "")
+            actual_model = str(data.get("modelVersion") or "").strip()
+            return {
+                "ok": True,
+                "provider": provider,
+                "model": model,
+                "actual_model": actual_model,
+                "base_url": base_url,
+                "reply": txt.strip()[:40],
+                "usage": usage_acc,
+            }

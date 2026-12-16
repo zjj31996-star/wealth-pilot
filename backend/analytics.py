@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .db import (
     DATA_DIR,
     EQUITY_CATEGORIES,
+    _today_cn_str,
     ensure_data_dir,
     get_all_settings_public,
     get_conn,
@@ -28,13 +29,13 @@ EMOTION_LABELS = {
 }
 
 
-def _compute_xirr(cashflows: List[Tuple[date, float]]) -> Optional[float]:
+def _compute_xirr(cashflows: List[Tuple[date, float]], min_days: int = 90) -> Optional[float]:
     if len(cashflows) < 2:
         return None
     if not (any(cf > 0 for _, cf in cashflows) and any(cf < 0 for _, cf in cashflows)):
         return None
     t0 = min(d for d, _ in cashflows)
-    if max((d - t0).days for d, _ in cashflows) < 7:
+    if max((d - t0).days for d, _ in cashflows) < min_days:
         return None
 
     def npv(rate: float) -> float:
@@ -152,7 +153,9 @@ def compute_portfolio_summary() -> Dict[str, Any]:
     knowledge = list_knowledge_cards()
     settings = get_all_settings_public()
 
-    total_cash = sum(a["cash_balance"] for a in accounts)
+    track_cash = bool(settings.get("track_cash", False))
+    raw_cash = sum(a["cash_balance"] for a in accounts)
+    total_cash = raw_cash if track_cash else 0.0
     total_holdings_mv = sum(h["market_value"] for h in holdings)
     total_assets = round(total_cash + total_holdings_mv, 2)
     day_profit = round(sum(h["day_pnl"] for h in holdings), 2)
@@ -207,13 +210,18 @@ def compute_portfolio_summary() -> Dict[str, Any]:
     net_principal = round(max(0.0, net_principal), 2)
     total_profit = round(total_assets - net_principal, 2)
     total_return_pct = round((total_profit / net_principal * 100.0), 2) if net_principal > 0 else 0.0
+    holding_span_days = 0
+    if cashflows:
+        earliest_cf = min(d for d, _ in cashflows)
+        holding_span_days = max(0, (date.today() - earliest_cf).days)
     if total_assets > 0:
         cashflows.append((date.today(), total_assets))
-    xirr_pct = _compute_xirr(cashflows)
+    xirr_pct = _compute_xirr(cashflows, min_days=90)
 
     # 4-Bucket Allocation
     cat_values: Dict[str, float] = {t["category"]: 0.0 for t in targets}
-    cat_values["cash_fixed"] = cat_values.get("cash_fixed", 0.0) + total_cash
+    if track_cash:
+        cat_values["cash_fixed"] = cat_values.get("cash_fixed", 0.0) + total_cash
     for h in holdings:
         c = h["category"]
         cat_values[c] = cat_values.get(c, 0.0) + h["market_value"]
@@ -223,6 +231,8 @@ def compute_portfolio_summary() -> Dict[str, Any]:
     for t in targets:
         c = t["category"]
         val = round(cat_values.get(c, 0.0), 2)
+        if not track_cash and c == "cash_fixed" and val <= 0:
+            continue
         if c in EQUITY_CATEGORIES:
             equity_value += val
         actual_pct = round((val / total_assets * 100.0), 2) if total_assets > 0 else 0.0
@@ -260,7 +270,7 @@ def compute_portfolio_summary() -> Dict[str, Any]:
     sector_exposure = []
     for sec, node in sorted(sector_map.items(), key=lambda kv: kv[1]["value"], reverse=True):
         pct = round((node["value"] / total_assets * 100.0), 2) if total_assets > 0 else 0.0
-        is_theme_over = sec not in ("现金固收", "宽基大盘") and pct > single_sector_max
+        is_theme_over = sec not in ("现金固收", "宽基大盘", "大盘宽基") and pct > single_sector_max
         sector_exposure.append(
             {
                 "sector": sec,
@@ -340,6 +350,7 @@ def compute_portfolio_summary() -> Dict[str, Any]:
 
     return {
         "as_of": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "track_cash": track_cash,
         "total_assets": total_assets,
         "total_cash": round(total_cash, 2),
         "total_holdings_value": round(total_holdings_mv, 2),
@@ -349,6 +360,8 @@ def compute_portfolio_summary() -> Dict[str, Any]:
         "day_profit": day_profit,
         "realized_profit": round(realized_profit_total, 2),
         "xirr_pct": xirr_pct,
+        "xirr_min_days": 90,
+        "holding_span_days": holding_span_days,
         "max_drawdown_pct": max_drawdown_pct,
         "equity_ratio": equity_ratio,
         "risk_max_equity_pct": risk_limit,
@@ -370,25 +383,92 @@ def compute_portfolio_summary() -> Dict[str, Any]:
     }
 
 
+def _principal_as_of(txs: List[Dict[str, Any]], as_of_date: str) -> float:
+    net_p = 0.0
+    for t in txs:
+        td = str(t.get("trade_date") or "")[:10]
+        if td and td > as_of_date:
+            continue
+        act = t["action"]
+        amt = float(t["amount"])
+        fee = float(t["fee"])
+        if act == "deposit":
+            net_p += amt
+        elif act == "withdraw":
+            net_p -= amt
+        elif act == "buy" and int(t["as_new_principal"]) == 1:
+            net_p += amt + fee
+    return round(max(0.0, net_p), 2)
+
+
 def record_today_snapshot() -> Dict[str, Any]:
     summary = compute_portfolio_summary()
-    today_str = date.today().isoformat()
+    today_str = _today_cn_str()
     total_assets = summary["total_assets"]
     net_principal = summary["net_principal"]
+    txs = list_transactions(limit=5000)
+    holdings = list_holdings()
+    any_today_price = any(h.get("price_is_today") for h in holdings)
 
     with get_conn() as conn:
-        prev = conn.execute(
-            "SELECT * FROM daily_snapshots WHERE snap_date < ? ORDER BY snap_date DESC LIMIT 1",
-            (today_str,),
-        ).fetchone()
-        if not prev or float(prev["nav_units"]) <= 0:
+        # 1. Reconcile any historical snapshots affected by backdated/edited transactions
+        hist_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM daily_snapshots WHERE snap_date < ? ORDER BY snap_date ASC",
+                (today_str,),
+            ).fetchall()
+        ]
+        prev_nav_chain = 1.0
+        prev_units_chain = 0.0
+        prev_p_chain = 0.0
+        for row in hist_rows:
+            s_date = row["snap_date"]
+            true_p = _principal_as_of(txs, s_date)
+            stored_p = round(float(row["net_principal"]), 2)
+            adj_assets = round(float(row["total_assets"]) + (true_p - stored_p), 2)
+            adj_profit = round(adj_assets - true_p, 2)
+            if prev_units_chain <= 0:
+                u_nav = round(adj_assets / true_p, 4) if true_p > 0 else 1.0
+                n_units = round(adj_assets / u_nav, 4) if u_nav > 0 else 0.0
+            else:
+                d_p = true_p - prev_p_chain
+                n_units = max(0.0, prev_units_chain + (d_p / (prev_nav_chain or 1.0)))
+                u_nav = round(adj_assets / n_units, 4) if n_units > 0 else 1.0
+
+            if (
+                abs(true_p - stored_p) > 0.005
+                or abs(u_nav - float(row["unit_nav"])) > 0.0001
+                or abs(n_units - float(row["nav_units"])) > 0.001
+            ):
+                conn.execute(
+                    """
+                    UPDATE daily_snapshots
+                    SET total_assets=?, net_principal=?, total_profit=?, unit_nav=?, nav_units=?
+                    WHERE snap_date=?
+                    """,
+                    (adj_assets, true_p, adj_profit, u_nav, round(n_units, 4), s_date),
+                )
+            prev_nav_chain = u_nav
+            prev_units_chain = n_units
+            prev_p_chain = true_p
+
+        # 2. On weekends without any live price update or new principal change, avoid creating bogus weekend day_profit rows
+        try:
+            is_weekend = date.fromisoformat(today_str).weekday() >= 5
+        except ValueError:
+            is_weekend = False
+        if is_weekend and not any_today_price and hist_rows and abs(net_principal - prev_p_chain) < 0.01:
+            existing_today = conn.execute("SELECT * FROM daily_snapshots WHERE snap_date = ?", (today_str,)).fetchone()
+            if not existing_today:
+                return dict(conn.execute("SELECT * FROM daily_snapshots ORDER BY snap_date DESC LIMIT 1").fetchone())
+
+        if prev_units_chain <= 0:
             unit_nav = round(total_assets / net_principal, 4) if net_principal > 0 else 1.0
             nav_units = round(total_assets / unit_nav, 4) if unit_nav > 0 else 0.0
         else:
-            prev_nav = float(prev["unit_nav"]) or 1.0
-            prev_units = float(prev["nav_units"])
-            delta_p = net_principal - float(prev["net_principal"])
-            nav_units = max(0.0, prev_units + (delta_p / prev_nav))
+            delta_p = net_principal - prev_p_chain
+            nav_units = max(0.0, prev_units_chain + (delta_p / (prev_nav_chain or 1.0)))
             unit_nav = round(total_assets / nav_units, 4) if nav_units > 0 else 1.0
 
         conn.execute(
@@ -412,119 +492,152 @@ def record_today_snapshot() -> Dict[str, Any]:
 
 
 def export_ai_analysis_bundle() -> Dict[str, Any]:
-    """Generate structured JSON + Markdown portfolio & learning dossier for Xiaodou AI."""
+    """Generate a clean, Fact-Only JSON + Markdown portfolio snapshot for external AI analysis."""
+    from .market import estimate_cn_funds_intraday_batch
+
     ensure_data_dir()
     summary = compute_portfolio_summary()
     holdings = [h for h in list_holdings() if h["shares"] > 0]
     watchlist = list_watchlist()
     txs = list_transactions(limit=200)
-    dca_plans = list_dca_plans()
-    knowledge = list_knowledge_cards()
-    logs = list_learning_logs(limit=30)
-    rebal = simulate_incremental_rebalance(summary["monthly_budget"])
+
+    est_map = estimate_cn_funds_intraday_batch(holdings)
+    confirmed_cnt = sum(1 for h in holdings if h.get("price_is_today"))
+    est_cnt = 0
+    for h in holdings:
+        code_digits = "".join(ch for ch in str(h.get("code") or "") if ch.isdigit())
+        est = est_map.get(code_digits)
+        if est and not h.get("price_is_today"):
+            est_cnt += 1
+            h["est_day_pct"] = float(est["est_day_pct"])
+            h["est_day_pnl"] = round(float(h["market_value"]) * h["est_day_pct"] / 100.0, 2)
+            h["est_source"] = est["est_source"]
+            h["est_updated_at"] = est["est_updated_at"]
+        else:
+            h["est_day_pct"] = None
+            h["est_day_pnl"] = None
+            h["est_source"] = None
+            h["est_updated_at"] = None
+
+    nav_status_line = f"官方已确认 {confirmed_cnt}/{len(holdings)}" + (f"（含盘中估值 {est_cnt} 只）" if est_cnt > 0 else "")
+    total_label = "总资产" if summary.get("track_cash") else "当前在投总市值"
+    total_assets = max(0.0, float(summary["total_assets"] or 0.0))
 
     bundle = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "purpose": "个人理财成长仓库分析数据包（供小豆 AI 持仓体检、行为复盘、下月加仓建议与定制新知识投喂使用）",
-        "summary": summary,
+        "schema": "fact_only_v2",
+        "nav_status": {
+            "confirmed_today": confirmed_cnt,
+            "intraday_estimated": est_cnt,
+            "total_holdings": len(holdings),
+            "label": nav_status_line,
+        },
+        "summary": {
+            "as_of": summary["as_of"],
+            "track_cash": summary.get("track_cash", False),
+            "total_assets": summary["total_assets"],
+            "total_holdings_value": summary["total_holdings_value"],
+            "total_cash": summary["total_cash"] if summary.get("track_cash") else None,
+            "net_principal": summary["net_principal"],
+            "total_profit": summary["total_profit"],
+            "total_return_pct": summary["total_return_pct"],
+            "day_profit_confirmed": summary["day_profit"],
+            "holding_span_days": summary.get("holding_span_days", 0),
+            "xirr_pct": summary["xirr_pct"],
+            "max_drawdown_pct": summary["max_drawdown_pct"],
+        },
         "holdings": holdings,
+        "transactions": txs,
         "watchlist": watchlist,
-        "dca_plans": dca_plans,
-        "next_month_incremental_rebalance": rebal,
-        "knowledge_progress": knowledge["stats"],
-        "recent_transactions": txs,
-        "learning_logs": logs,
     }
 
     json_path = DATA_DIR / "ai_portfolio_snapshot.json"
     md_path = DATA_DIR / "ai_portfolio_report.md"
     json_path.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    xirr_text = (
+        f"{summary['xirr_pct']:+.2f}%"
+        if summary["xirr_pct"] is not None
+        else f"持有期较短，暂不年化（已持有 {summary.get('holding_span_days', 0)} 天，满 {summary.get('xirr_min_days', 90)} 天后统计）"
+    )
+
     lines = [
-        f"# 个人理财成长仓库体检报告 ({bundle['generated_at']})",
+        f"# 投资账户事实快照 ({bundle['generated_at']})",
         "",
-        "## 1. 资金阶段、学习进度与核心指标",
-        f"- **投资阶段**: {summary['stage']['name']}（{summary['stage']['range']}）",
-        f"- **技能学习进度**: 已掌握 {knowledge['stats']['mastered']} / {knowledge['stats']['total']} 节技巧课（{knowledge['stats']['progress_pct']}%）",
-        f"- **总资产**: ¥{summary['total_assets']:,.2f}（闲置现金 ¥{summary['total_cash']:,.2f}，持仓市值 ¥{summary['total_holdings_value']:,.2f}）",
+        "## 1. 账户总览",
+        f"- **估值状态**: {nav_status_line}",
+        f"- **{total_label}**: ¥{summary['total_assets']:,.2f}"
+        + (f"（含闲置现金 ¥{summary['total_cash']:,.2f}）" if summary.get("track_cash") else "（未纳入银行卡/活期现金）"),
         f"- **累计净投入本金**: ¥{summary['net_principal']:,.2f}",
         f"- **累计总盈亏**: ¥{summary['total_profit']:+,.2f}（{summary['total_return_pct']:+.2f}%）",
-        f"- **XIRR 真实年化**: {summary['xirr_pct'] if summary['xirr_pct'] is not None else '样本不足(需满7天)'}% | **最大回撤**: {summary['max_drawdown_pct']}%",
-        f"- **权益类仓位**: {summary['equity_ratio']}%（上限 {summary['risk_max_equity_pct']}%）| **单板块上限**: {summary['single_sector_max_pct']}%",
+        f"- **历史最大回撤**: {summary['max_drawdown_pct']}% | **XIRR 年化**: {xirr_text}",
         "",
-        "## 2. 四大类配置 & 下月增量再平衡测算（新投入 ¥" + f"{summary['monthly_budget']:,.0f}）",
-        "| 资产大类 | 当前市值 | 实际占比 | 目标占比 | 建议新投入分配 | 投入后占比 |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: |",
+        "## 2. 当前持仓明细",
+        "| 代码 | 名称 | 一级分类 | 二级属性标签 | 持有量 | 摊薄成本 | 最新净值/状态 | 市值 | 持仓盈亏 | 占比 | 持有天数 / 7天赎回状态 | 备注 |",
+        "| :--- | :--- | :--- | :--- | ---: | ---: | :--- | ---: | ---: | ---: | :--- | :--- |",
     ]
-    alloc_map = {a["category"]: a for a in summary["allocations"]}
-    for p in rebal["plan"]:
-        cur_pct = alloc_map.get(p["category"], {}).get("actual_pct", 0)
+    for h in holdings:
+        weight = (h["market_value"] / total_assets * 100.0) if total_assets > 0 else 0.0
+        if h.get("price_is_today"):
+            nav_cell = f"{h['current_price']:.4f} (官方确认 {h['price_date'][5:]})"
+        elif h.get("est_day_pct") is not None:
+            nav_cell = f"{h['current_price']:.4f} (昨收{h['price_date'][5:]} · 盘中估值{h['est_day_pct']:+.2f}%)"
+        else:
+            nav_cell = f"{h['current_price']:.4f} ({h['price_date'][5:] or '-'})"
+
+        h_days = h.get("holding_days")
+        if h["unit_label"] == "份" and h_days is not None:
+            if (h.get("locked_7d_shares") or 0) > 0.01:
+                hold_cell = f"{h_days}天 · 满7天 {h['free_7d_shares']:.2f}份 / 待满 {h['locked_7d_shares']:.2f}份({str(h.get('next_free_7d_date') or '')[5:]}起免)"
+            else:
+                hold_cell = f"{h_days}天 · 已满7天({h['shares']:.2f}份免赎回费)"
+        elif h_days is not None:
+            hold_cell = f"{h_days}天"
+        else:
+            hold_cell = "-"
+
+        sub_tag_cell = (h.get("sub_tags") or "").strip() or "-"
+        note_cell = (h.get("thesis") or "").strip()
         lines.append(
-            f"| {p['label']} | ¥{p['current_value']:,.2f} | {cur_pct}% | {p['target_pct']}% | ¥{p['suggested_add']:,.2f} | {p['after_pct']}% |"
+            f"| {h['code']} | {h['name']} | {h['sector']} | {sub_tag_cell} | "
+            f"{h['shares']:.2f}{h['unit_label']} | {h['avg_cost']:.4f} | {nav_cell} | "
+            f"¥{h['market_value']:,.2f} | ¥{h['unrealized_pnl']:+,.2f} ({h['unrealized_pnl_pct']:+.2f}%) | "
+            f"{weight:.1f}% | {hold_cell} | {note_cell} |"
         )
 
     lines += [
         "",
-        "## 3. 细分板块敞口透视（防隐藏集中度风险）",
-        "| 细分板块 | 当前金额 | 占总资产 | 基金数 | 风险状态 |",
-        "| :--- | ---: | ---: | ---: | :--- |",
-    ]
-    for s in summary["sector_exposure"]:
-        flag = "⚠️ 超单板块上限" if s["over_limit"] else "正常"
-        lines.append(f"| {s['sector']} | ¥{s['value']:,.2f} | {s['pct']}% | {s['holdings_count']} | {flag} |")
-
-    lines += [
-        "",
-        "## 4. 正式持仓明细（含建仓逻辑）",
-        "| 代码 | 名称 | 板块 | 持有量 | 成本 | 现价 | 盈亏 | 建仓核心逻辑 |",
+        "## 3. 交易流水明细",
+        "| 日期 | 方向 | 代码与名称 | 成交金额 | 确认份额 | 成交单价 | 手续费 | 备注 |",
         "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
     ]
-    for h in holdings:
+    for t in txs[:50]:
+        target = f"{t['holding_name']} ({t['holding_code']})" if t["holding_code"] else t["account_name"]
+        user_note = (t.get("reason") or "").strip()
         lines.append(
-            f"| {h['code']} | {h['name']} | {h['sector']} | {h['shares']:.2f}{h['unit_label']} | {h['avg_cost']:.4f} | {h['current_price']:.4f} | ¥{h['unrealized_pnl']:+,.2f} ({h['unrealized_pnl_pct']:+.2f}%) | {h['thesis'] or '未填'} |"
+            f"| {t['trade_date']} | {t['action'].upper()} | {target} | ¥{t['amount']:,.2f} | "
+            f"{t['shares']:.2f} | {t['price']:.4f} | ¥{t['fee']:.2f} | {user_note} |"
         )
 
     if watchlist:
         lines += [
             "",
-            "## 5. 板块研学与模拟观察池（待进场评估）",
-            "| 板块 | 代表基金 | 周期属性 | 近1年涨跌 | 近1年最大回撤 | 近1年分位 | 模拟盈亏 | 状态 |",
-            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
+            "## 4. 自选观察池",
+            "| 代码 | 官方名称 | 一级分类 | 近1年涨跌幅 | 近1年最大回撤 | 近1年估值分位 |",
+            "| :--- | :--- | :--- | ---: | ---: | ---: |",
         ]
         for w in watchlist:
             yr = f"{w['year_return_pct']:+.1f}%" if w["year_return_pct"] is not None else "-"
             dd = f"-{w['year_max_drawdown_pct']:.1f}%" if w["year_max_drawdown_pct"] is not None else "-"
             pc = f"{w['year_percentile']:.0f}%" if w["year_percentile"] is not None else "-"
-            sim = f"{w['sim_pnl_pct']:+.2f}%" if w["sim_pnl_pct"] is not None else "未开启"
-            lines.append(
-                f"| {w['sector']} | {w['name']}({w['code']}) | {w['cycle_type']} | {yr} | {dd} | {pc} | {sim} | {w['status']} |"
-            )
-
-    lines += ["", "## 6. 交易心态行为统计"]
-    for e in summary["emotion_stats"]:
-        lines.append(
-            f"- **{e['label']}**: {e['count']} 笔 | 买入 ¥{e['buy_amount']:,.2f} | 卖出 ¥{e['sell_amount']:,.2f} | 已实现 ¥{e['realized_pnl']:+,.2f}"
-        )
-
-    lines += ["", "## 7. 近期交易与复盘记录（最近 15 笔）"]
-    for t in txs[:15]:
-        emo_label = EMOTION_LABELS.get(t["emotion"], t["emotion"])
-        target = f"{t['holding_name']}({t['holding_code']})" if t["holding_code"] else t["account_name"]
-        lines.append(
-            f"- [{t['trade_date']}] **{t['action'].upper()}** {target} ¥{t['amount']:,.2f} | 心态:{emo_label} | 理由:{t['reason'] or '无'} | 复盘:{t['lesson'] or '待补'}"
-        )
-
-    if logs:
-        lines += ["", "## 8. 学习日记"]
-        for lg in logs[:8]:
-            lines.append(f"- **[{lg['log_date']}] {lg['title']}**：{lg['content']}")
+            lines.append(f"| {w['code']} | {w['name']} | {w['sector']} | {yr} | {dd} | {pc} |")
 
     prompt_text = (
-        "请你作为我的个人理财教练，读取我最新的仓库报告（`wealth_pilot/data/ai_portfolio_report.md` 或下方内容），帮我完成 4 件事：\n"
-        "1. 【持仓体检】评估我目前四大类和细分板块的集中度风险，找出潜在软肋；\n"
-        "2. 【行为复盘】根据我的心态标签和交易理由，指出我在操作中存在哪些行为偏差；\n"
-        f"3. 【下月加仓方案】我下月计划新投入 ¥{summary['monthly_budget']:.0f}，结合增量再平衡测算和观察池标的近1年分位，给出稳健的分批定投/加仓建议（不盲目追高）；\n"
-        "4. 【新知识技巧投喂】根据我当前最薄弱的 1 个环节，给我写 1 张 3 分钟就能读懂的实战技巧卡（含人话原理、实操动作、1道自测题），不要盲目推荐新基金代码。"
+        "以下是我最新的纯事实账户快照（不买个股，仅投资基金/固收/黄金）。\n"
+        "请基于客观数据为我做深度分析：\n"
+        "1. 评估当前资产结构、细分板块集中度与真实波动风险（区分大盘宽基与双创高波动宽基）；\n"
+        "2. 指出当前持仓与观察池的潜在重叠或盲区；\n"
+        "3. 结合当前市场环境与我的持有期，给出客观、可执行的后续观察与分批配置建议。"
     )
 
     md_content = "\n".join(lines)

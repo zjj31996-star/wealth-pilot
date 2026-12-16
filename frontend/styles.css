@@ -264,6 +264,12 @@ html, body {
   box-shadow: 0 14px 34px rgba(15, 23, 42, 0.22);
   position: relative;
   overflow: hidden;
+  cursor: pointer;
+  transition: transform 0.12s;
+}
+
+.hero-card:active {
+  transform: scale(0.994);
 }
 
 .hero-card::after {
@@ -931,6 +937,124 @@ input:focus, select:focus, textarea:focus {
   padding: 10px 12px;
 }
 
+/* Market Indices Strip (A-Share + US) */
+.indices-section + .indices-section {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.indices-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 7px;
+}
+
+.indices-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.indices-grid.cols-3,
+.indices-grid.cols-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.indices-grid.cols-3-fixed {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media (min-width: 720px) {
+  .indices-grid.cols-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .indices-grid.cols-4 {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.index-tile {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 8px 10px;
+  min-width: 0;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.index-tile:hover {
+  border-color: var(--primary);
+  background: var(--surface-hover);
+}
+
+.index-tile.gold-tile {
+  background: linear-gradient(135deg, var(--gold-soft) 0%, var(--surface-subtle) 75%);
+  border-color: var(--gold-border);
+}
+
+.sector-rank-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.sector-rank-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 11px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+
+.board-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.board-mini {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.index-tile .idx-name {
+  font-size: 11.5px;
+  color: var(--text-sec);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.index-tile .idx-price {
+  font-size: 14px;
+  font-weight: 700;
+  margin-top: 2px;
+  color: var(--text);
+}
+
+.index-tile .idx-chg {
+  font-size: 11px;
+  font-weight: 600;
+  margin-top: 1px;
+}
+
 /* Desktop Wide-Screen Responsive Layout (>= 900px) */
 @media (min-width: 900px) {
   .app-shell {
@@ -1003,7 +1127,8 @@ input:focus, select:focus, textarea:focus {
   }
 
   #tab-overview > .hero-card,
-  #tab-overview > .action-banner {
+  #tab-overview > .action-banner,
+  #tab-overview > .market-indices-card {
     grid-column: 1 / -1;
   }
 

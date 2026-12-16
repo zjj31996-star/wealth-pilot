@@ -1,5 +1,7 @@
 import hashlib
 import hmac
+import json
+import re
 import time
 from datetime import date
 from pathlib import Path
@@ -11,7 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .ai_agent import handle_ai_chat, test_ai_connection
+from .ai_agent import get_ai_job_status, start_ai_chat_job, test_ai_connection
 from .analytics import (
     compute_portfolio_summary,
     export_ai_analysis_bundle,
@@ -20,6 +22,7 @@ from .analytics import (
 )
 from .db import (
     approve_draft,
+    clean_asset_name,
     clear_ai_messages,
     clear_all_portfolio_data,
     create_account,
@@ -54,10 +57,14 @@ from .db import (
     list_watchlist,
     load_demo_data,
     record_transaction,
+    recover_interrupted_ai_jobs,
     reject_draft,
+    reset_ai_usage_stats,
     restore_db_backup,
+    save_ai_profile,
     save_allocation_targets,
     set_setting,
+    switch_ai_profile,
     toggle_dca_plan,
     update_account,
     update_dca_plan,
@@ -69,7 +76,13 @@ from .db import (
     update_watchlist_item,
     verify_password,
 )
-from .market import fetch_1y_risk_stats, lookup_quote, sync_all_prices
+from .market import (
+    estimate_cn_funds_intraday_batch,
+    fetch_1y_risk_stats,
+    fetch_market_indices,
+    lookup_quote,
+    sync_all_prices,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
@@ -88,6 +101,7 @@ app.add_middleware(
 @app.on_event("startup")
 def _startup() -> None:
     init_db()
+    recover_interrupted_ai_jobs()
 
 
 # ---------- Auth ----------
@@ -137,6 +151,7 @@ class SettingsUpdateReq(BaseModel):
     monthly_budget: Optional[float] = None
     risk_max_equity_pct: Optional[float] = None
     single_sector_max_pct: Optional[float] = None
+    track_cash: Optional[bool] = None
     investor_goal: Optional[str] = None
     ai_provider: Optional[str] = None
     ai_api_key: Optional[str] = None
@@ -144,6 +159,7 @@ class SettingsUpdateReq(BaseModel):
     ai_base_url: Optional[str] = None
     ai_proxy_url: Optional[str] = None
     ai_write_mode: Optional[str] = None
+    ai_thinking_mode: Optional[str] = None
 
 
 class AiChatReq(BaseModel):
@@ -163,7 +179,8 @@ class HoldingReq(BaseModel):
     code: str = Field(min_length=1)
     name: str = Field(min_length=1)
     category: str = "broad_index"
-    sector: str = "宽基大盘"
+    sector: str = "成长宽基(双创)"
+    sub_tags: str = ""
     market: str = "cn_fund"
     unit_label: str = "份"
     account_id: int
@@ -177,6 +194,7 @@ class HoldingPatchReq(BaseModel):
     name: Optional[str] = None
     category: Optional[str] = None
     sector: Optional[str] = None
+    sub_tags: Optional[str] = None
     market: Optional[str] = None
     unit_label: Optional[str] = None
     shares: Optional[float] = None
@@ -395,10 +413,49 @@ def change_password(req: PasswordChangeReq) -> Dict[str, Any]:
     return {"ok": True, "message": "密码已更新"}
 
 
+def _enrich_holdings_intraday(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    est_map = estimate_cn_funds_intraday_batch(items)
+    for h in items:
+        code = "".join(ch for ch in str(h.get("code") or "") if ch.isdigit())
+        est = est_map.get(code)
+        if est and not h.get("price_is_today"):
+            est_pct = float(est["est_day_pct"])
+            mv = float(h.get("market_value") or 0)
+            cp = float(h.get("current_price") or 0)
+            h["est_day_pct"] = est_pct
+            h["est_day_pnl"] = round(mv * est_pct / 100.0, 2)
+            h["est_price"] = round(cp * (1.0 + est_pct / 100.0), 4) if cp > 0 else 0.0
+            h["est_source"] = est["est_source"]
+            h["est_updated_at"] = est["est_updated_at"]
+        else:
+            h["est_day_pct"] = None
+            h["est_day_pnl"] = None
+            h["est_price"] = None
+            h["est_source"] = None
+            h["est_updated_at"] = None
+    return items
+
+
 # ---------- Dashboard, Settings & Rebalance ----------
 @app.get("/api/dashboard", dependencies=[Depends(require_auth)])
 def get_dashboard() -> Dict[str, Any]:
-    return {"summary": compute_portfolio_summary(), "settings": get_all_settings_public()}
+    summary = compute_portfolio_summary()
+    enriched = _enrich_holdings_intraday(list_holdings())
+    est_items = [h for h in enriched if h.get("est_day_pnl") is not None]
+    if est_items:
+        est_total = sum(
+            float(h["day_pnl"] or 0) if h.get("price_is_today") else float(h["est_day_pnl"] or 0)
+            for h in enriched
+            if h.get("shares", 0) > 0
+        )
+        summary["est_day_profit"] = round(est_total, 2)
+        summary["has_intraday_est"] = True
+        summary["est_updated_at"] = est_items[0].get("est_updated_at")
+    else:
+        summary["est_day_profit"] = summary.get("day_profit", 0.0)
+        summary["has_intraday_est"] = False
+        summary["est_updated_at"] = None
+    return {"summary": summary, "settings": get_all_settings_public()}
 
 
 @app.put("/api/settings", dependencies=[Depends(require_auth)])
@@ -409,6 +466,8 @@ def put_settings(req: SettingsUpdateReq) -> Dict[str, Any]:
         set_setting("risk_max_equity_pct", str(min(100.0, max(0.0, req.risk_max_equity_pct))))
     if req.single_sector_max_pct is not None:
         set_setting("single_sector_max_pct", str(min(100.0, max(1.0, req.single_sector_max_pct))))
+    if req.track_cash is not None:
+        set_setting("track_cash", "1" if req.track_cash else "0")
     if req.investor_goal is not None:
         set_setting("investor_goal", req.investor_goal.strip())
     if req.ai_provider is not None and req.ai_provider in ("gemini", "openai"):
@@ -423,7 +482,57 @@ def put_settings(req: SettingsUpdateReq) -> Dict[str, Any]:
         set_setting("ai_proxy_url", req.ai_proxy_url.strip())
     if req.ai_write_mode is not None and req.ai_write_mode in ("safe", "auto"):
         set_setting("ai_write_mode", req.ai_write_mode)
+    if req.ai_thinking_mode is not None and req.ai_thinking_mode in ("fast", "deep"):
+        set_setting("ai_thinking_mode", req.ai_thinking_mode)
+    if any(x is not None for x in (req.ai_provider, req.ai_api_key, req.ai_model, req.ai_base_url, req.ai_proxy_url)):
+        active_slot = get_setting("ai_active_slot", "slot1")
+        if active_slot not in ("slot1", "slot2"):
+            active_slot = "slot1"
+        save_ai_profile(
+            active_slot,
+            {
+                "provider": req.ai_provider,
+                "api_key": req.ai_api_key,
+                "model": req.ai_model,
+                "base_url": req.ai_base_url,
+                "proxy_url": req.ai_proxy_url,
+            },
+            activate=True,
+        )
     return get_all_settings_public()
+
+
+class AiProfileSaveReq(BaseModel):
+    label: Optional[str] = None
+    provider: str = "openai"
+    model: str = ""
+    base_url: str = ""
+    api_key: Optional[str] = None
+    proxy_url: str = ""
+    ai_write_mode: Optional[str] = None
+    activate: bool = True
+
+
+class AiProfileSwitchReq(BaseModel):
+    slot: str
+
+
+@app.post("/api/ai/profiles/switch", dependencies=[Depends(require_auth)])
+def api_switch_ai_profile(req: AiProfileSwitchReq) -> Dict[str, Any]:
+    try:
+        return switch_ai_profile(req.slot)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/ai/profiles/{slot}", dependencies=[Depends(require_auth)])
+def api_save_ai_profile(slot: str, req: AiProfileSaveReq) -> Dict[str, Any]:
+    try:
+        if req.ai_write_mode in ("safe", "auto"):
+            set_setting("ai_write_mode", req.ai_write_mode)
+        return save_ai_profile(slot, req.model_dump(), activate=req.activate)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # ---------- Built-in AI Assistant (Gemini + OpenAI compatible) ----------
@@ -438,10 +547,15 @@ def api_clear_ai_messages() -> Dict[str, Any]:
     return {"ok": True}
 
 
+@app.get("/api/ai/status", dependencies=[Depends(require_auth)])
+def api_ai_status() -> Dict[str, Any]:
+    return get_ai_job_status()
+
+
 @app.post("/api/ai/chat", dependencies=[Depends(require_auth)])
 def api_ai_chat(req: AiChatReq) -> Dict[str, Any]:
     try:
-        return handle_ai_chat(req.message, req.image_base64, req.image_mime)
+        return start_ai_chat_job(req.message, req.image_base64, req.image_mime)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -456,6 +570,11 @@ def api_ai_test() -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.post("/api/ai/usage/reset", dependencies=[Depends(require_auth)])
+def api_ai_usage_reset() -> Dict[str, Any]:
+    return reset_ai_usage_stats()
 
 
 @app.get("/api/rebalance/simulate", dependencies=[Depends(require_auth)])
@@ -491,17 +610,19 @@ def api_update_account(account_id: int, req: AccountReq) -> Dict[str, Any]:
 
 @app.get("/api/holdings", dependencies=[Depends(require_auth)])
 def api_list_holdings() -> List[Dict[str, Any]]:
-    return list_holdings()
+    return _enrich_holdings_intraday(list_holdings())
 
 
 @app.post("/api/holdings", dependencies=[Depends(require_auth)])
 def api_create_holding(req: HoldingReq) -> Dict[str, Any]:
     try:
+        official_name = _resolve_official_name(req.code, req.name, req.market)
         return create_or_get_holding(
             code=req.code,
-            name=req.name,
+            name=official_name,
             category=req.category,
             sector=req.sector,
+            sub_tags=req.sub_tags,
             market=req.market,
             account_id=req.account_id,
             unit_label=req.unit_label,
@@ -522,6 +643,7 @@ def api_patch_holding(holding_id: int, req: HoldingPatchReq) -> Dict[str, Any]:
             name=req.name,
             category=req.category,
             sector=req.sector,
+            sub_tags=req.sub_tags,
             market=req.market,
             unit_label=req.unit_label,
             shares=req.shares,
@@ -720,9 +842,27 @@ def api_list_watchlist() -> List[Dict[str, Any]]:
     return list_watchlist()
 
 
+def _resolve_official_name(code: str, fallback_name: str, market: str = "auto") -> str:
+    """For 6-digit fund/ETF codes, force lookup of official name to prevent code-name mismatch."""
+    c_digits = "".join(ch for ch in (code or "") if ch.isdigit())
+    cleaned_fallback = clean_asset_name(fallback_name, code)
+    if len(c_digits) != 6 or market == "manual":
+        return cleaned_fallback
+    try:
+        q = lookup_quote(c_digits, market or "auto")
+        if q and q.get("name"):
+            return clean_asset_name(str(q["name"]), c_digits)
+    except Exception:
+        pass
+    return cleaned_fallback
+
+
 @app.post("/api/watchlist", dependencies=[Depends(require_auth)])
 def api_create_watchlist(req: WatchlistCreateReq) -> Dict[str, Any]:
-    return create_watchlist_item(req.model_dump())
+    data = req.model_dump()
+    if data.get("code"):
+        data["name"] = _resolve_official_name(data["code"], data["name"], data.get("market") or "auto")
+    return create_watchlist_item(data)
 
 
 @app.patch("/api/watchlist/{item_id}", dependencies=[Depends(require_auth)])
@@ -801,14 +941,38 @@ def api_watchlist_promote(item_id: int, req: WatchlistPromoteReq) -> Dict[str, A
 @app.get("/api/watchlist/sector-prompt", dependencies=[Depends(require_auth)])
 def api_sector_research_prompt(sector: str) -> Dict[str, Any]:
     sec = sector.strip() or "未知板块"
+    summary = compute_portfolio_summary()
+    holdings = list_holdings()
+    held_lines = ", ".join(
+        f"{h['name']}({h.get('code') or ''}, {h.get('sector') or ''}, ¥{round(float(h.get('market_value') or 0), 0):.0f})"
+        for h in holdings
+    ) or "暂无持仓"
     prompt = (
-        f"我不熟悉【{sec}】这个投资板块，请不要直接推荐我立刻买哪只基金，而是帮我做一份新手友好的《板块研学卡》：\n"
-        f"1. 用大白话解释【{sec}】在产业链里的位置和赚钱逻辑；\n"
-        "2. 说明它是偏强周期、成长景气还是防守型，以及平时应该盯哪 2~3 个硬指标；\n"
-        "3. 列出历史上这个板块最容易让人亏钱的主要风险和大坑；\n"
-        "4. 给出 1~2 个主流跟踪指数或低费率 ETF/场外联接代码（仅作观察练手抓手）；\n"
-        "5. 请额外输出一段标准 JSON（字段：sector, name, code, market, cycle_type, plain_intro, key_indicators, main_risks, suggested_max_pct），"
-        "并帮我用 `python scripts/xiaodou_import.py --sector` 导入到我的理财仓库观察池。"
+        f"我不熟悉【{sec}】这个投资板块，请不要直接喊我买，而是基于当前宏观环境、估值位置与产业链逻辑，为我做一份客观、深度且新手友好的《板块研学卡》：\n"
+        f"【我的当前仓库概况】总资产 ¥{summary.get('total_assets', 0):.2f}，权益占比 {summary.get('equity_ratio', 0):.1f}%（当前持仓：{held_lines}）。\n\n"
+        f"请重点分析：\n"
+        f"1. 用大白话解释【{sec}】在产业链里的位置和核心赚钱逻辑；\n"
+        f"2. 它属于强周期、成长景气、稳健红利还是避险防守？当前估值/景气度处于什么位置？平时应盯哪 2~3 个硬指标；\n"
+        f"3. 历史上这个板块最容易让人亏钱的主要风险、大坑和最大回撤来源；\n"
+        f"4. 给出 1 个最具代表性的低费率指数基金或场外联接代码（6位纯基金/ETF代码，不买个股，仅作观察练手），并判断与我现有持仓是否重叠；\n\n"
+        f"5. 【重要】请在回复最后额外输出一段标准 ```json ... ``` 代码块，方便我一键导入 WealthPilot 系统：\n"
+        "```json\n"
+        "{\n"
+        '  "watchlist": [\n'
+        "    {\n"
+        f'      "sector": "{sec}",\n'
+        '      "name": "代表基金或ETF名称",\n'
+        '      "code": "6位代码",\n'
+        '      "market": "cn_fund",\n'
+        '      "cycle_type": "强周期|成长景气|稳健红利|避险防守",\n'
+        '      "plain_intro": "2~3句大白话产业链与赚钱逻辑",\n'
+        '      "key_indicators": "2~3个核心跟踪硬指标",\n'
+        '      "main_risks": "主要回撤风险与常见踩坑点",\n'
+        '      "suggested_max_pct": 10\n'
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "```"
     )
     return {"sector": sec, "prompt": prompt}
 
@@ -894,11 +1058,351 @@ def api_lookup_quote(code: str, market: str = "auto") -> Dict[str, Any]:
     return quote
 
 
+@app.get("/api/market/indices", dependencies=[Depends(require_auth)])
+def api_market_indices(force: bool = False) -> Dict[str, Any]:
+    return fetch_market_indices(force=force)
+
+
 @app.post("/api/market/sync", dependencies=[Depends(require_auth)])
 def api_sync_market() -> Dict[str, Any]:
     res = sync_all_prices()
     snap = record_today_snapshot()
-    return {"sync": res, "snapshot": snap}
+    indices = fetch_market_indices(force=True)
+    return {"sync": res, "snapshot": snap, "indices": indices}
+
+
+class ExternalJsonImportReq(BaseModel):
+    raw_text: str = Field(..., min_length=2)
+    auto_analyze_1y: bool = True
+
+
+def _extract_json_payload(raw_text: str) -> Any:
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("请输入外部 AI 返回的 JSON 或包含 JSON 代码块的完整回复")
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    fenced = re.findall(r"```(?:json)?\s*([\s\S]*?)```", text, flags=re.IGNORECASE)
+    for block in fenced:
+        b = block.strip()
+        if not b:
+            continue
+        try:
+            return json.loads(b)
+        except Exception:
+            continue
+    for opener, closer in (("{", "}"), ("[", "]")):
+        start = text.find(opener)
+        end = text.rfind(closer)
+        if start != -1 and end > start:
+            try:
+                return json.loads(text[start : end + 1])
+            except Exception:
+                pass
+    raise ValueError("未识别到合法 JSON，请确认粘贴了外部 AI 回复中的 ```json ... ``` 代码块或纯 JSON 内容")
+
+
+@app.get("/api/ai/external-prompt", dependencies=[Depends(require_auth)])
+def api_external_ai_prompt(topic: str = "") -> Dict[str, Any]:
+    summary = compute_portfolio_summary()
+    holdings = _enrich_holdings_intraday([h for h in list_holdings() if h["shares"] > 0])
+    watchlist = list_watchlist()
+
+    confirmed_cnt = sum(1 for h in holdings if h.get("price_is_today"))
+    est_cnt = sum(1 for h in holdings if h.get("est_day_pct") is not None)
+    nav_status = f"官方已确认 {confirmed_cnt}/{len(holdings)}" + (f"（含盘中估值 {est_cnt} 只）" if est_cnt > 0 else "")
+    total_assets = max(0.0, float(summary.get("total_assets") or 0.0))
+    total_label = "总资产" if summary.get("track_cash") else "当前在投总市值"
+
+    h_rows = []
+    for h in holdings:
+        weight = (float(h["market_value"]) / total_assets * 100.0) if total_assets > 0 else 0.0
+        nav_note = (
+            f"官方{h['price_date'][5:]}"
+            if h.get("price_is_today")
+            else (
+                f"昨收{h['price_date'][5:]}·盘中估{h['est_day_pct']:+.2f}%"
+                if h.get("est_day_pct") is not None
+                else f"净值{h['price_date'][5:]}"
+            )
+        )
+        h_days = h.get("holding_days")
+        if h["unit_label"] == "份" and h_days is not None:
+            fee_txt = (
+                f"持有{h_days}天(待满7天 {h['locked_7d_shares']:.2f}份)"
+                if (h.get("locked_7d_shares") or 0) > 0.01
+                else f"持有{h_days}天(已满7天)"
+            )
+        elif h_days is not None:
+            fee_txt = f"持有{h_days}天"
+        else:
+            fee_txt = "-"
+        sub_tag_txt = f" [{h['sub_tags']}]" if (h.get("sub_tags") or "").strip() else ""
+        h_rows.append(
+            f"- {h['name']} ({h.get('code') or '手动'}) | {h.get('sector') or '-'}{sub_tag_txt} | "
+            f"占比 {weight:.1f}% | 市值 ¥{float(h.get('market_value') or 0):.2f} | 成本 {float(h.get('avg_cost') or 0):.4f} | "
+            f"现价 {float(h.get('current_price') or 0):.4f} ({nav_note}) | 盈亏 {float(h.get('unrealized_pnl') or 0):+.2f} ({float(h.get('unrealized_pnl_pct') or 0):+.2f}%) | {fee_txt}"
+        )
+    holding_lines = "\n".join(h_rows) or "- 暂无持仓"
+    watch_lines = ", ".join(
+        f"{w['name']} ({w.get('code') or '-'} / {w['sector']})"
+        for w in watchlist[:10]
+    ) or "暂无观察池条目"
+
+    xirr_str = (
+        f"{summary['xirr_pct']:+.2f}%"
+        if summary.get("xirr_pct") is not None
+        else f"持有期较短，暂不年化（已持有 {summary.get('holding_span_days', 0)} 天）"
+    )
+
+    user_q = topic.strip() or "请基于上述纯事实持仓数据与当前市场环境，评估我的资产结构、波动集中度与风险盲区，并给出客观的后续观察与配置思路。"
+    prompt = (
+        f"你是一位客观、严谨、不迎合用户的基金与黄金配置顾问（只投资纯基金/ETF/固收/黄金，不买个股）。\n"
+        f"请完全基于下面我的纯事实账户快照做深度逻辑推演：\n\n"
+        f"【账户事实快照（{date.today().isoformat()}）】\n"
+        f"- {total_label}：¥{summary.get('total_assets', 0):.2f} | 累计净投入：¥{summary.get('net_principal', 0):.2f} | 累计盈亏：¥{summary.get('total_profit', 0):+.2f} ({summary.get('total_return_pct', 0):+.2f}%)\n"
+        f"- 净值状态：{nav_status} | XIRR：{xirr_str} | 权益占比：{summary.get('equity_ratio', 0):.1f}%\n"
+        f"- 当前持仓：\n{holding_lines}\n"
+        f"- 自选观察池：{watch_lines}\n\n"
+        f"【本次想请你深度分析的问题】\n{user_q}\n\n"
+        f"【输出要求】\n"
+        f"1. 先用清晰、有逻辑的中文回答我的问题（包含宏观/估值/周期位置、大盘宽基与双创高波动宽基的真实风险区分、持仓重叠度与回撤情景）。\n"
+        f"2. 在回答最后，附带一段标准 ```json ... ``` 代码块，方便我一键导入 WealthPilot 系统（不需要的字段可省略或留空数组）：\n"
+        "```json\n"
+        "{\n"
+        '  "watchlist": [\n'
+        "    {\n"
+        '      "sector": "板块名称（如 电力公用 / 红利低波）",\n'
+        '      "name": "代表指数基金或ETF官方名称（不含括号代码）",\n'
+        '      "code": "6位基金或ETF代码",\n'
+        '      "market": "cn_fund",\n'
+        '      "cycle_type": "强周期|成长景气|稳健红利|避险防守",\n'
+        '      "plain_intro": "2~3句大白话产业链与赚钱逻辑",\n'
+        '      "key_indicators": "2~3个核心跟踪硬指标",\n'
+        '      "main_risks": "主要回撤风险与常见踩坑点",\n'
+        '      "suggested_max_pct": 10\n'
+        "    }\n"
+        "  ],\n"
+        '  "knowledge_cards": [\n'
+        "    {\n"
+        '      "level": "L2",\n'
+        '      "topic": "主题分类",\n'
+        '      "title": "1条可落地的实战技巧标题",\n'
+        '      "summary": "核心原理（2~4句）",\n'
+        '      "actionable_tip": "下次操作时的具体执行动作",\n'
+        '      "quiz_question": "1道自测思考题"\n'
+        "    }\n"
+        "  ],\n"
+        '  "learning_log": {\n'
+        '    "title": "本次深度研判核心结论",\n'
+        '    "content": "精炼总结（100~300字）",\n'
+        '    "tags": "外部AI,深度研判"\n'
+        "  }\n"
+        "}\n"
+        "```"
+    )
+    return {"prompt": prompt, "date": date.today().isoformat()}
+
+
+@app.post("/api/ai/import-json", dependencies=[Depends(require_auth)])
+def api_ai_import_json(req: ExternalJsonImportReq) -> Dict[str, Any]:
+    try:
+        payload = _extract_json_payload(req.raw_text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    # Normalize flexible external AI JSON shapes into {watchlist, knowledge_cards, learning_log, drafts}
+    watchlist_items: List[Dict[str, Any]] = []
+    knowledge_items: List[Dict[str, Any]] = []
+    learning_logs: List[Dict[str, Any]] = []
+    draft_items: List[Dict[str, Any]] = []
+
+    def _collect_item(obj: Any) -> None:
+        if not isinstance(obj, dict):
+            return
+        if any(k in obj for k in ("watchlist", "knowledge_cards", "knowledge_card", "learning_log", "log", "drafts")):
+            wl = obj.get("watchlist")
+            if isinstance(wl, list):
+                watchlist_items.extend([x for x in wl if isinstance(x, dict)])
+            elif isinstance(wl, dict):
+                watchlist_items.append(wl)
+            kc = obj.get("knowledge_cards") or obj.get("knowledge_card")
+            if isinstance(kc, list):
+                knowledge_items.extend([x for x in kc if isinstance(x, dict)])
+            elif isinstance(kc, dict):
+                knowledge_items.append(kc)
+            ll = obj.get("learning_log") or obj.get("log")
+            if isinstance(ll, list):
+                learning_logs.extend([x for x in ll if isinstance(x, dict)])
+            elif isinstance(ll, dict):
+                learning_logs.append(ll)
+            dr = obj.get("drafts")
+            if isinstance(dr, list):
+                draft_items.extend([x for x in dr if isinstance(x, dict)])
+            return
+        # Direct single-type object fallback
+        if obj.get("sector") and (obj.get("name") or obj.get("plain_intro")):
+            watchlist_items.append(obj)
+        elif obj.get("title") and obj.get("summary"):
+            knowledge_items.append(obj)
+        elif obj.get("title") and obj.get("content"):
+            learning_logs.append(obj)
+
+    if isinstance(payload, list):
+        for entry in payload:
+            _collect_item(entry)
+    elif isinstance(payload, dict):
+        _collect_item(payload)
+    else:
+        raise HTTPException(status_code=400, detail="JSON 顶层必须是对象 {...} 或数组 [...]")
+
+    if not (watchlist_items or knowledge_items or learning_logs or draft_items):
+        raise HTTPException(
+            status_code=400,
+            detail="JSON 格式有效，但未找到可导入字段（支持 watchlist / knowledge_cards / learning_log / drafts）",
+        )
+
+    create_db_backup(reason="external_ai_import")
+
+    existing_wl = list_watchlist()
+    imported_wl: List[Dict[str, Any]] = []
+    for raw in watchlist_items:
+        sector = str(raw.get("sector") or "").strip()
+        name = str(raw.get("name") or sector).strip()
+        code = str(raw.get("code") or "").strip().upper()
+        if not sector or not name:
+            continue
+        market = str(raw.get("market") or "cn_fund").strip() or "cn_fund"
+        if code:
+            name = _resolve_official_name(code, name, market)
+        match = next(
+            (
+                w
+                for w in existing_wl
+                if (code and str(w.get("code") or "").upper() == code)
+                or (w.get("sector") == sector and w.get("name") == name)
+            ),
+            None,
+        )
+        fields = {
+            "sector": sector,
+            "code": code,
+            "name": name,
+            "category": str(raw.get("category") or "sector_theme"),
+            "market": market,
+            "cycle_type": str(raw.get("cycle_type") or "成长景气"),
+            "plain_intro": str(raw.get("plain_intro") or "").strip(),
+            "key_indicators": str(raw.get("key_indicators") or "").strip(),
+            "main_risks": str(raw.get("main_risks") or "").strip(),
+            "suggested_max_pct": float(raw.get("suggested_max_pct") or 10.0),
+            "step_card_done": 1 if str(raw.get("plain_intro") or "").strip() else 0,
+        }
+        if match:
+            saved = update_watchlist_item(match["id"], fields)
+            action = "updated"
+        else:
+            saved = create_watchlist_item(fields)
+            existing_wl.append(saved)
+            action = "created"
+
+        if req.auto_analyze_1y and code and code.isdigit() and len(code) == 6:
+            stats = fetch_1y_risk_stats(code, market)
+            if stats:
+                saved = update_watchlist_item(
+                    saved["id"],
+                    {
+                        "current_price": stats["current_price"],
+                        "year_return_pct": stats["year_return_pct"],
+                        "year_max_drawdown_pct": stats["year_max_drawdown_pct"],
+                        "year_percentile": stats["year_percentile"],
+                        "volatility_level": stats["volatility_level"],
+                        "stats_updated_at": stats["stats_updated_at"],
+                        "step_risk_checked": 1,
+                    },
+                )
+        imported_wl.append({"id": saved["id"], "name": saved["name"], "sector": saved["sector"], "code": saved.get("code"), "action": action})
+
+    imported_kc: List[Dict[str, Any]] = []
+    for raw in knowledge_items:
+        title = str(raw.get("title") or "").strip()
+        summary_txt = str(raw.get("summary") or "").strip()
+        if not title or not summary_txt:
+            continue
+        card = create_knowledge_card(
+            {
+                "level": str(raw.get("level") or "L2").strip() or "L2",
+                "topic": str(raw.get("topic") or "外部AI研判").strip(),
+                "title": title,
+                "summary": summary_txt,
+                "actionable_tip": str(raw.get("actionable_tip") or "").strip(),
+                "quiz_question": str(raw.get("quiz_question") or "").strip(),
+                "source": "external_ai",
+            }
+        )
+        imported_kc.append({"id": card["id"], "title": card["title"], "level": card["level"]})
+
+    imported_logs: List[Dict[str, Any]] = []
+    stage_name = str(compute_portfolio_summary().get("stage", {}).get("name") or "启蒙试水期")
+    for raw in learning_logs:
+        title = str(raw.get("title") or "").strip()
+        content = str(raw.get("content") or "").strip()
+        if not title or not content:
+            continue
+        log = create_learning_log(
+            str(raw.get("log_date") or date.today().isoformat()),
+            title,
+            content,
+            str(raw.get("tags") or "外部AI,深度研判"),
+            str(raw.get("stage") or stage_name),
+        )
+        imported_logs.append({"id": log["id"], "title": log["title"]})
+
+    imported_drafts: List[Dict[str, Any]] = []
+    for raw in draft_items:
+        asset_name = str(raw.get("asset_name") or raw.get("name") or "").strip()
+        amount = float(raw.get("amount") or 0)
+        if not asset_name or amount <= 0:
+            continue
+        d = create_draft(
+            {
+                "account_name": str(raw.get("account_name") or "天天基金"),
+                "asset_code": str(raw.get("asset_code") or raw.get("code") or "").strip().upper(),
+                "asset_name": asset_name,
+                "tx_type": str(raw.get("tx_type") or "buy"),
+                "tx_date": str(raw.get("tx_date") or date.today().isoformat()),
+                "amount": amount,
+                "shares": float(raw.get("shares") or 0),
+                "price": float(raw.get("price") or 0),
+                "category": str(raw.get("category") or "sector_theme"),
+                "sector": str(raw.get("sector") or ""),
+                "note": str(raw.get("note") or "外部AI建议草稿"),
+                "source": "external_ai",
+            }
+        )
+        imported_drafts.append({"id": d["id"], "asset_name": d["asset_name"], "amount": d["amount"]})
+
+    parts = []
+    if imported_wl:
+        parts.append(f"研学观察池 {len(imported_wl)} 条")
+    if imported_kc:
+        parts.append(f"技巧卡 {len(imported_kc)} 张")
+    if imported_logs:
+        parts.append(f"成长日记 {len(imported_logs)} 篇")
+    if imported_drafts:
+        parts.append(f"待核对草稿 {len(imported_drafts)} 笔")
+
+    return {
+        "ok": True,
+        "summary_text": "已安全导入：" + ("、".join(parts) if parts else "0 条"),
+        "imported": {
+            "watchlist": imported_wl,
+            "knowledge_cards": imported_kc,
+            "learning_logs": imported_logs,
+            "drafts": imported_drafts,
+        },
+    }
 
 
 @app.post("/api/ai/export", dependencies=[Depends(require_auth)])

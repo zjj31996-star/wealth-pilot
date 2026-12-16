@@ -1,11 +1,22 @@
 import json
 import re
-from datetime import datetime
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import httpx
 
 from .db import get_conn
+
+try:
+    CN_TZ: Any = ZoneInfo("Asia/Shanghai")
+except Exception:
+    CN_TZ = timezone(timedelta(hours=8))
+
+
+def _now_cn() -> datetime:
+    return datetime.now(CN_TZ)
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
@@ -24,35 +35,126 @@ def _guess_cn_etf_symbol(code: str) -> str:
     return f"sh{c}"
 
 
-def fetch_cn_fund_quote(code: str, client: httpx.Client) -> Optional[Dict[str, Any]]:
-    """Fetch China mutual fund quote: try Tiantian estimate first, fallback to Eastmoney pingzhongdata official NAV."""
-    clean = re.sub(r"\D", "", code)
-    if len(clean) != 6:
-        return None
-    # 1. Try Tiantian real-time estimate endpoint
-    url = f"http://fundgz.1234567.com.cn/js/{clean}.js"
+def fetch_cn_fund_quotes_batch(codes: List[str], client: httpx.Client) -> Dict[str, Dict[str, Any]]:
+    """Batch-fetch latest official mutual fund NAVs from Eastmoney mobile API + Sina (no CDN static file lag)."""
+    clean_codes = []
+    for c in codes:
+        cc = re.sub(r"\D", "", c or "")
+        if len(cc) == 6 and cc not in clean_codes:
+            clean_codes.append(cc)
+    if not clean_codes:
+        return {}
+
+    mob_map: Dict[str, Dict[str, Any]] = {}
+    sina_map: Dict[str, Dict[str, Any]] = {}
+
+    # 1. Eastmoney mobile FundMNFInfo (gives official dividend-adjusted NAVCHGRT)
     try:
-        resp = client.get(url, headers=HEADERS, timeout=6.0)
-        if resp.status_code == 200:
-            match = re.search(r"jsonpgz\((.*)\);?", resp.text.strip())
-            if match:
-                data = json.loads(match.group(1))
-                prev_nav = float(data.get("dwjz") or 0)
-                est_nav = float(data.get("gsz") or prev_nav)
-                if est_nav > 0 or prev_nav > 0:
-                    return {
-                        "code": clean,
-                        "name": data.get("name", ""),
-                        "current_price": est_nav if est_nav > 0 else prev_nav,
-                        "prev_price": prev_nav if prev_nav > 0 else est_nav,
-                        "updated_at": data.get("gztime") or data.get("jzrq") or datetime.now().strftime("%Y-%m-%d %H:%M"),
-                        "source": "天天基金估值",
+        ts_bust = int(time.time() * 1000)
+        mob_url = (
+            "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNFInfo"
+            f"?pageIndex=1&pageSize={max(20, len(clean_codes) + 5)}"
+            "&plat=Android&appType=ttjj&product=EFund&Version=1&deviceid=1"
+            f"&Fcodes={','.join(clean_codes)}&_={ts_bust}"
+        )
+        r_mob = client.get(mob_url, headers={"User-Agent": HEADERS["User-Agent"]}, timeout=8.0)
+        if r_mob.status_code == 200:
+            for item in (r_mob.json() or {}).get("Datas") or []:
+                fc = str(item.get("FCODE") or "").strip()
+                nav = float(item.get("NAV") or 0)
+                pdate = str(item.get("PDATE") or "").strip()
+                if len(fc) == 6 and nav > 0 and pdate:
+                    chg_raw = item.get("NAVCHGRT")
+                    chg_pct: Optional[float] = None
+                    try:
+                        if chg_raw not in (None, "", "--"):
+                            chg_pct = round(float(chg_raw), 2)
+                    except (TypeError, ValueError):
+                        chg_pct = None
+                    mob_map[fc] = {
+                        "code": fc,
+                        "name": str(item.get("SHORTNAME") or fc).strip(),
+                        "current_price": nav,
+                        "updated_at": pdate,
+                        "official_day_pct": chg_pct,
+                        "source": "东财官方实时库",
                     }
     except Exception:
         pass
 
-    # 2. Rock-solid fallback: Eastmoney official pingzhongdata (works for bond & equity funds)
-    url_official = f"https://fund.eastmoney.com/pingzhongdata/{clean}.js"
+    # 2. Sina batch f_* (gives exact 4-decimal prev_nav & cross-verifies date)
+    try:
+        sina_url = "https://hq.sinajs.cn/list=" + ",".join(f"f_{c}" for c in clean_codes)
+        r_sina = client.get(sina_url, headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"}, timeout=8.0)
+        if r_sina.status_code == 200:
+            for line in r_sina.text.strip().splitlines():
+                m = re.match(r'var\s+hq_str_f_(\d{6})="([^"]*)"', line.strip())
+                if not m:
+                    continue
+                fc, body = m.group(1), m.group(2)
+                parts = body.split(",")
+                if len(parts) < 5:
+                    continue
+                cur_nav = float(parts[1] or 0)
+                prev_nav = float(parts[3] or cur_nav)
+                jzrq = parts[4].strip()
+                if cur_nav > 0 and jzrq:
+                    sina_map[fc] = {
+                        "code": fc,
+                        "name": parts[0].strip() or fc,
+                        "current_price": cur_nav,
+                        "prev_price": prev_nav if prev_nav > 0 else cur_nav,
+                        "updated_at": jzrq,
+                        "source": "新浪基金净值",
+                    }
+    except Exception:
+        pass
+
+    results: Dict[str, Dict[str, Any]] = {}
+    for fc in clean_codes:
+        m_it = mob_map.get(fc)
+        s_it = sina_map.get(fc)
+        if m_it and (not s_it or m_it["updated_at"] >= s_it["updated_at"]):
+            cur = m_it["current_price"]
+            chg_pct = m_it.get("official_day_pct")
+            eff_prev = round(cur / (1.0 + chg_pct / 100.0), 6) if (chg_pct is not None and chg_pct > -99.0) else cur
+            # Use Sina's exact 4-decimal prev_nav when dates match and there is no dividend gap
+            if s_it and s_it["updated_at"] == m_it["updated_at"] and s_it["prev_price"] > 0:
+                raw_prev = s_it["prev_price"]
+                if chg_pct is None or abs(((cur - raw_prev) / raw_prev * 100.0) - chg_pct) <= 0.15:
+                    eff_prev = raw_prev
+            results[fc] = {
+                "code": fc,
+                "name": m_it["name"],
+                "current_price": cur,
+                "prev_price": eff_prev,
+                "official_day_pct": chg_pct,
+                "updated_at": m_it["updated_at"],
+                "source": m_it["source"],
+            }
+        elif s_it:
+            cur = s_it["current_price"]
+            prev = s_it["prev_price"]
+            pct = round((cur - prev) / prev * 100.0, 2) if prev > 0 else 0.0
+            results[fc] = {
+                **s_it,
+                "official_day_pct": pct,
+            }
+    return results
+
+
+def fetch_cn_fund_quote(code: str, client: httpx.Client) -> Optional[Dict[str, Any]]:
+    """Fetch China mutual fund quote: fast mobile/Sina API first, cache-busted pingzhongdata fallback."""
+    clean = re.sub(r"\D", "", code)
+    if len(clean) != 6:
+        return None
+
+    batch = fetch_cn_fund_quotes_batch([clean], client)
+    if clean in batch:
+        return batch[clean]
+
+    # Fallback: Eastmoney official pingzhongdata with cache-busting query param
+    url_official = f"https://fund.eastmoney.com/pingzhongdata/{clean}.js?_={int(time.time())}"
     try:
         resp = client.get(url_official, headers=HEADERS, timeout=10.0)
         if resp.status_code != 200:
@@ -71,13 +173,24 @@ def fetch_cn_fund_quote(code: str, client: httpx.Client) -> Optional[Dict[str, A
         prev_nav = float(prev.get("y") or cur_nav)
         if cur_nav <= 0:
             return None
+        eq_ret = latest.get("equityReturn")
+        chg_pct: Optional[float] = None
+        try:
+            if eq_ret is not None:
+                chg_pct = round(float(eq_ret), 2)
+        except (TypeError, ValueError):
+            chg_pct = None
+        eff_prev = prev_nav if prev_nav > 0 else cur_nav
+        if chg_pct is not None and eff_prev > 0 and abs(((cur_nav - eff_prev) / eff_prev * 100.0) - chg_pct) > 0.15:
+            eff_prev = round(cur_nav / (1.0 + chg_pct / 100.0), 6)
         ts_ms = latest.get("x")
-        dt_str = datetime.fromtimestamp(ts_ms / 1000.0).strftime("%Y-%m-%d") if ts_ms else datetime.now().strftime("%Y-%m-%d")
+        dt_str = datetime.fromtimestamp(ts_ms / 1000.0, tz=CN_TZ).strftime("%Y-%m-%d") if ts_ms else _now_cn().strftime("%Y-%m-%d")
         return {
             "code": clean,
             "name": name_m.group(1).strip() if name_m else clean,
             "current_price": cur_nav,
-            "prev_price": prev_nav if prev_nav > 0 else cur_nav,
+            "prev_price": eff_prev,
+            "official_day_pct": chg_pct,
             "updated_at": dt_str,
             "source": "东方财富官方净值",
         }
@@ -112,15 +225,94 @@ def fetch_cn_etf_quote(code: str, client: httpx.Client) -> Optional[Dict[str, An
             "name": name,
             "current_price": cur_price,
             "prev_price": prev_close if prev_close > 0 else cur_price,
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "updated_at": _now_cn().strftime("%Y-%m-%d %H:%M"),
             "source": "腾讯ETF行情",
         }
     except Exception:
         return None
 
 
+def fetch_cn_gold_quote(client: httpx.Client) -> Optional[Dict[str, Any]]:
+    """Fetch live domestic SGE Au99.99 gold price in RMB/gram with real exchange trade date."""
+    # 1. Primary: Sina SGE Au99.99 (includes exact SGE trading date in parts[12], preventing weekend false day_pnl)
+    try:
+        resp = client.get(
+            "https://hq.sinajs.cn/list=gds_AU9999",
+            headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"},
+            timeout=8.0,
+        )
+        if resp.status_code == 200:
+            m = re.search(r'="([^"]+)"', resp.text)
+            if m:
+                parts = m.group(1).split(",")
+                cur_price = float(parts[0] or 0) if len(parts) > 0 else 0.0
+                prev_price = float(parts[7] or 0) if len(parts) > 7 and parts[7] else cur_price
+                if cur_price > 0:
+                    dt_txt = ""
+                    if len(parts) >= 13 and parts[12] and parts[6]:
+                        dt_txt = f"{parts[12].strip()} {parts[6].strip()[:5]}"
+                    p_clean = prev_price if prev_price > 0 else cur_price
+                    pct = round((cur_price - p_clean) / p_clean * 100.0, 2) if p_clean > 0 else 0.0
+                    return {
+                        "code": "AU9999",
+                        "name": "黄金Au99.99",
+                        "current_price": round(cur_price, 2),
+                        "prev_price": round(p_clean, 2),
+                        "official_day_pct": pct,
+                        "updated_at": dt_txt or _now_cn().strftime("%Y-%m-%d %H:%M"),
+                        "source": "上海金交所Au99.99(新浪)",
+                    }
+    except Exception:
+        pass
+
+    # 2. Fallback: Eastmoney SGE Au99.99 (with f86 trade timestamp so weekend refreshes don't stamp weekend date)
+    try:
+        resp = client.get(
+            "https://push2.eastmoney.com/api/qt/stock/get?secid=118.AU9999&fields=f43,f58,f60,f86",
+            headers={**HEADERS, "Referer": "https://quote.eastmoney.com/"},
+            timeout=8.0,
+        )
+        if resp.status_code == 200:
+            data = (resp.json() or {}).get("data") or {}
+            raw_cur = float(data.get("f43") or 0)
+            raw_prev = float(data.get("f60") or 0)
+            if raw_cur > 0:
+                cur_price = round(raw_cur / 100.0, 2)
+                prev_price = round(raw_prev / 100.0, 2) if raw_prev > 0 else cur_price
+                f86 = int(data.get("f86") or 0)
+                upd_str = (
+                    datetime.fromtimestamp(f86, tz=CN_TZ).strftime("%Y-%m-%d %H:%M")
+                    if f86 > 1_000_000_000
+                    else _now_cn().strftime("%Y-%m-%d %H:%M")
+                )
+                pct = round((cur_price - prev_price) / prev_price * 100.0, 2) if prev_price > 0 else 0.0
+                return {
+                    "code": "AU9999",
+                    "name": str(data.get("f58") or "黄金9999"),
+                    "current_price": cur_price,
+                    "prev_price": prev_price,
+                    "official_day_pct": pct,
+                    "updated_at": upd_str,
+                    "source": "上海金交所Au99.99(东财)",
+                }
+    except Exception:
+        pass
+    return None
+
+
+def _is_auto_gold_item(code: str, market: str, category: str = "", unit_label: str = "") -> bool:
+    if market == "cn_gold":
+        return True
+    if market == "manual":
+        c = (code or "").strip().upper()
+        return category == "gold" or unit_label == "克" or c.startswith("GOLD") or c in ("AU9999", "AUTD")
+    return False
+
+
 def lookup_quote(code: str, market: str = "auto") -> Optional[Dict[str, Any]]:
     with httpx.Client(follow_redirects=True) as client:
+        if market == "cn_gold" or code.strip().upper() in ("GOLD_ACC", "AU9999", "AUTD"):
+            return fetch_cn_gold_quote(client)
         if market == "cn_fund":
             return fetch_cn_fund_quote(code, client)
         if market in ("cn_etf", "cn_stock"):
@@ -177,7 +369,7 @@ def _compute_1y_risk_metrics(prices: List[float]) -> Optional[Dict[str, Any]]:
         "year_percentile": round(percentile, 1),
         "volatility_level": vol_level,
         "sample_days": len(valid),
-        "stats_updated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "stats_updated_at": _now_cn().strftime("%Y-%m-%d %H:%M"),
     }
 
 
@@ -233,16 +425,46 @@ def sync_all_prices() -> Dict[str, Any]:
     skipped_manual = 0
 
     with get_conn() as conn:
-        h_rows = conn.execute("SELECT id, code, name, market FROM holdings").fetchall()
-        w_rows = conn.execute("SELECT id, code, name, market FROM watchlist WHERE code != ''").fetchall()
+        h_rows = conn.execute("SELECT id, code, name, market, category, unit_label FROM holdings").fetchall()
+        w_rows = conn.execute("SELECT id, code, name, market, category FROM watchlist WHERE code != ''").fetchall()
 
     with httpx.Client(follow_redirects=True) as client:
+        gold_cache: Optional[Dict[str, Any]] = None
+        gold_checked = False
+
+        def _get_gold() -> Optional[Dict[str, Any]]:
+            nonlocal gold_cache, gold_checked
+            if not gold_checked:
+                gold_cache = fetch_cn_gold_quote(client)
+                gold_checked = True
+            return gold_cache
+
+        # Pre-fetch all cn_fund quotes in one fast batch (Eastmoney mobile + Sina)
+        all_fund_codes = [
+            r["code"] for r in list(h_rows) + list(w_rows)
+            if r["market"] == "cn_fund" and not _is_auto_gold_item(r["code"], r["market"], r["category"])
+        ]
+        fund_batch = fetch_cn_fund_quotes_batch(all_fund_codes, client)
+
+        def _get_fund(code: str) -> Optional[Dict[str, Any]]:
+            clean = re.sub(r"\D", "", code or "")
+            if clean in fund_batch:
+                return fund_batch[clean]
+            return fetch_cn_fund_quote(code, client)
+
         h_quotes: List[Tuple[int, Dict[str, Any]]] = []
         for r in h_rows:
+            if _is_auto_gold_item(r["code"], r["market"], r["category"], r["unit_label"]):
+                gq = _get_gold()
+                if gq:
+                    h_quotes.append((r["id"], {**gq, "code": r["code"], "name": r["name"]}))
+                else:
+                    failed_holdings.append({"id": r["id"], "code": r["code"], "name": r["name"]})
+                continue
             if r["market"] == "manual":
                 skipped_manual += 1
                 continue
-            q = fetch_cn_fund_quote(r["code"], client) if r["market"] == "cn_fund" else fetch_cn_etf_quote(r["code"], client)
+            q = _get_fund(r["code"]) if r["market"] == "cn_fund" else fetch_cn_etf_quote(r["code"], client)
             if q:
                 h_quotes.append((r["id"], q))
             else:
@@ -250,21 +472,27 @@ def sync_all_prices() -> Dict[str, Any]:
 
         w_quotes: List[Tuple[int, Dict[str, Any]]] = []
         for r in w_rows:
+            if _is_auto_gold_item(r["code"], r["market"], r["category"]):
+                gq = _get_gold()
+                if gq:
+                    w_quotes.append((r["id"], gq))
+                continue
             if r["market"] == "manual":
                 continue
-            q = fetch_cn_fund_quote(r["code"], client) if r["market"] == "cn_fund" else fetch_cn_etf_quote(r["code"], client)
+            q = _get_fund(r["code"]) if r["market"] == "cn_fund" else fetch_cn_etf_quote(r["code"], client)
             if q:
                 w_quotes.append((r["id"], q))
 
+    now_cn_str = _now_cn().strftime("%Y-%m-%d %H:%M:%S")
     with get_conn() as conn:
         for hid, q in h_quotes:
             conn.execute(
                 """
                 UPDATE holdings
-                SET current_price=?, prev_price=?, price_updated_at=?, updated_at=datetime('now', 'localtime')
+                SET current_price=?, prev_price=?, official_day_pct=?, price_updated_at=?, updated_at=?
                 WHERE id=?
                 """,
-                (q["current_price"], q["prev_price"], q["updated_at"], hid),
+                (q["current_price"], q["prev_price"], q.get("official_day_pct"), q["updated_at"], now_cn_str, hid),
             )
             updated_holdings.append({"id": hid, "code": q["code"], "name": q["name"], "current_price": q["current_price"]})
 
@@ -272,10 +500,10 @@ def sync_all_prices() -> Dict[str, Any]:
             conn.execute(
                 """
                 UPDATE watchlist
-                SET current_price=?, updated_at=datetime('now', 'localtime')
+                SET current_price=?, updated_at=?
                 WHERE id=?
                 """,
-                (q["current_price"], wid),
+                (q["current_price"], now_cn_str, wid),
             )
             updated_watchlist += 1
 
@@ -286,5 +514,551 @@ def sync_all_prices() -> Dict[str, Any]:
         "skipped_manual": skipped_manual,
         "updated": updated_holdings,
         "failed": failed_holdings,
-        "synced_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "synced_at": now_cn_str,
     }
+
+
+_INDEX_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+
+_CN_INDEX_SPECS = [
+    ("v_sh000001", "000001", "上证指数"),
+    ("v_sz399001", "399001", "深证成指"),
+    ("v_sz399006", "399006", "创业板指"),
+    ("v_sh000300", "000300", "沪深300"),
+    ("v_sh000688", "000688", "科创50"),
+    ("v_sh000698", "000698", "科创100"),
+    ("v_sh000905", "000905", "中证500"),
+    ("v_sh000852", "000852", "中证1000"),
+    ("v_sh000922", "000922", "中证红利"),
+    ("v_bj899050", "899050", "北证50"),
+]
+_US_INDEX_SPECS = [
+    ("v_us.INX", "INX", "标普500"),
+    ("v_us.IXIC", "IXIC", "纳斯达克"),
+    ("v_us.NDX", "NDX", "纳斯达克100"),
+    ("v_us.DJI", "DJI", "道琼斯"),
+]
+_SECTOR_ETF_SPECS = [
+    ("v_sh512480", "512480", "半导体", "半导体ETF"),
+    ("v_sz159819", "159819", "人工智能", "人工智能ETF"),
+    ("v_sh515880", "515880", "通信/5G", "通信ETF"),
+    ("v_sz159732", "159732", "消费电子/PCB", "消费电子ETF"),
+    ("v_sh515220", "515220", "煤炭能源", "煤炭ETF"),
+    ("v_sh512400", "512400", "有色金属", "有色金属ETF"),
+    ("v_sh518880", "518880", "黄金避险", "黄金ETF"),
+    ("v_sh515790", "515790", "光伏新能源", "光伏ETF"),
+    ("v_sh512010", "512010", "医药健康", "医药ETF"),
+    ("v_sh512690", "512690", "白酒消费", "酒ETF"),
+    ("v_sh512660", "512660", "国防军工", "军工ETF"),
+    ("v_sh512800", "512800", "银行金融", "银行ETF"),
+]
+
+
+def _fmt_gtimg_time(raw: str) -> str:
+    s = (raw or "").strip()
+    if len(s) == 14 and s.isdigit():
+        return f"{s[4:6]}-{s[6:8]} {s[8:10]}:{s[10:12]}"
+    if len(s) >= 16 and "-" in s:
+        return s[5:16]
+    return s
+
+
+def _fetch_em_industry_boards(client: httpx.Client) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Fetch top gaining and losing A-share industry boards from Eastmoney."""
+    def _pull(po: int) -> List[Dict[str, Any]]:
+        url = (
+            f"https://push2.eastmoney.com/api/qt/clist/get"
+            f"?pn=1&pz=40&po={po}&np=1&fltt=2&invt=2&fid=f3&fs=m:90+t:2+f:!50"
+            f"&fields=f12,f14,f2,f3,f4"
+        )
+        r = client.get(url, headers={**HEADERS, "Referer": "https://quote.eastmoney.com/"}, timeout=6.0)
+        if r.status_code != 200:
+            return []
+        diff = ((r.json() or {}).get("data") or {}).get("diff") or []
+        out: List[Dict[str, Any]] = []
+        for it in diff:
+            name = str(it.get("f14") or "").strip()
+            if not name or any(ch in name for ch in ("Ⅰ", "Ⅱ", "Ⅲ")):
+                continue
+            out.append({
+                "symbol": str(it.get("f12") or ""),
+                "name": name,
+                "price": round(float(it.get("f2") or 0), 2),
+                "change_pct": round(float(it.get("f3") or 0), 2),
+                "change": round(float(it.get("f4") or 0), 2),
+            })
+            if len(out) >= 8:
+                break
+        return out
+
+    try:
+        return _pull(1), _pull(0)
+    except Exception:
+        return [], []
+
+
+_METAL_SPECS = [
+    ("gds_AU9999", "118.AU9999", "Au99.99", "上海金", 1.0, 2),
+    ("gds_AGTD", "118.AGTD", "Ag", "白银", 1000.0, 3),
+    ("gds_PT9995", "118.PT9995", "Pt99.95", "铂金", 1.0, 2),
+]
+
+
+def _fetch_domestic_metals(client: httpx.Client) -> List[Dict[str, Any]]:
+    """Fetch domestic RMB/gram quotes for Shanghai Gold, Silver, and Platinum in order."""
+    by_var: Dict[str, Dict[str, Any]] = {}
+    # 1. Primary: Sina single batch request for SGE Au99.99, Ag(T+D), Pt99.95
+    try:
+        resp = client.get(
+            "https://hq.sinajs.cn/list=gds_AU9999,gds_AGTD,gds_PT9995",
+            headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"},
+            timeout=6.0,
+        )
+        if resp.status_code == 200:
+            for line in resp.text.strip().splitlines():
+                m_var = re.match(r"var\s+hq_str_(\w+)\s*=\"([^\"]*)\"", line.strip())
+                if not m_var:
+                    continue
+                vname, raw = m_var.group(1), m_var.group(2)
+                if not raw:
+                    continue
+                parts = raw.split(",")
+                cur = float(parts[0] or 0) if len(parts) > 0 else 0.0
+                prev = float(parts[7] or 0) if len(parts) > 7 and parts[7] else cur
+                if cur > 0:
+                    dt_txt = ""
+                    if len(parts) >= 13 and parts[12] and parts[6]:
+                        dt_txt = f"{parts[12].strip()[5:]} {parts[6].strip()[:5]}"
+                    by_var[vname] = {"cur": cur, "prev": prev if prev > 0 else cur, "updated_at": dt_txt}
+    except Exception:
+        pass
+
+    # 2. Per-item fallback via Eastmoney if any metal missing
+    out: List[Dict[str, Any]] = []
+    for sina_key, em_secid, sym, label, divisor, dec in _METAL_SPECS:
+        item = by_var.get(sina_key)
+        if not item:
+            try:
+                r = client.get(
+                    f"https://push2.eastmoney.com/api/qt/stock/get?secid={em_secid}&fields=f43,f60",
+                    headers={**HEADERS, "Referer": "https://quote.eastmoney.com/"},
+                    timeout=6.0,
+                )
+                if r.status_code == 200:
+                    d = (r.json() or {}).get("data") or {}
+                    c_raw = float(d.get("f43") or 0) / 100.0
+                    p_raw = float(d.get("f60") or 0) / 100.0
+                    if c_raw > 0:
+                        item = {"cur": c_raw, "prev": p_raw if p_raw > 0 else c_raw, "updated_at": ""}
+            except Exception:
+                pass
+        if not item:
+            continue
+        cur_p = round(item["cur"] / divisor, dec)
+        prev_p = round(item["prev"] / divisor, dec)
+        chg = round(cur_p - prev_p, dec)
+        pct = round(((cur_p - prev_p) / prev_p * 100.0), 2) if prev_p > 0 else 0.0
+        out.append({
+            "symbol": sym,
+            "name": label,
+            "unit": "元/克",
+            "price": cur_p,
+            "prev_price": prev_p,
+            "change": chg,
+            "change_pct": pct,
+            "updated_at": item["updated_at"] or _now_cn().strftime("%m-%d %H:%M"),
+        })
+    return out
+
+
+def fetch_market_indices(force: bool = False) -> Dict[str, Any]:
+    """Fetch A-share indices, US indices, and sector movements with a 60s cache."""
+    now_ts = time.time()
+    cached = _INDEX_CACHE.get("data")
+    if not force and cached and (now_ts - float(_INDEX_CACHE.get("ts") or 0.0) < 60.0):
+        return cached
+
+    cn_list: List[Dict[str, Any]] = []
+    us_list: List[Dict[str, Any]] = []
+    gold_list: List[Dict[str, Any]] = []
+    sectors: List[Dict[str, Any]] = []
+    boards_up: List[Dict[str, Any]] = []
+    boards_down: List[Dict[str, Any]] = []
+    source = "腾讯财经"
+
+    all_gtimg = (
+        "sh000001,sz399001,sz399006,sh000300,sh000688,sh000698,sh000905,sh000852,sh000922,bj899050,"
+        "us.INX,us.IXIC,us.NDX,us.DJI,"
+        "sh512480,sz159819,sh515880,sz159732,sh515220,sh512400,sh518880,sh515790,sh512010,sh512690,sh512660,sh512800"
+    )
+
+    with httpx.Client(follow_redirects=True) as client:
+        # 1. Primary: Tencent batch quote (single request for all indices + sector ETFs)
+        try:
+            url = f"https://qt.gtimg.cn/q={all_gtimg}"
+            resp = client.get(url, headers=HEADERS, timeout=8.0)
+            if resp.status_code == 200:
+                text = resp.content.decode("gbk", errors="ignore")
+                parsed: Dict[str, Dict[str, Any]] = {}
+                for line in text.strip().splitlines():
+                    key = line.split("=", 1)[0].strip()
+                    m = re.search(r'="([^"]+)"', line)
+                    if not m:
+                        continue
+                    parts = m.group(1).split("~")
+                    if len(parts) < 33:
+                        continue
+                    price = float(parts[3] or 0)
+                    if price <= 0:
+                        continue
+                    chg = float(parts[31] or 0)
+                    pct = float(parts[32] or 0)
+                    parsed[key] = {
+                        "price": round(price, 3 if price < 10 else 2),
+                        "change": round(chg, 3 if price < 10 else 2),
+                        "change_pct": round(pct, 2),
+                        "updated_at": _fmt_gtimg_time(parts[30]),
+                    }
+                for key, sym, label in _CN_INDEX_SPECS:
+                    if key in parsed:
+                        cn_list.append({"symbol": sym, "name": label, **parsed[key]})
+                for key, sym, label in _US_INDEX_SPECS:
+                    if key in parsed:
+                        us_list.append({"symbol": sym, "name": label, **parsed[key]})
+                for key, sym, sector_name, etf_name in _SECTOR_ETF_SPECS:
+                    if key in parsed:
+                        sectors.append({"symbol": sym, "name": sector_name, "etf_name": etf_name, **parsed[key]})
+        except Exception:
+            pass
+
+        # 2. Fallback for core indices if Tencent failed
+        if not cn_list or not us_list:
+            try:
+                source = "东方财富"
+                em_url = (
+                    "https://push2.eastmoney.com/api/qt/ulist.np/get"
+                    "?fltt=2&secids=1.000001,0.399001,0.399006,1.000300,1.000688,1.000698,100.SPX,100.NDX,100.DJIA"
+                    "&fields=f12,f14,f2,f3,f4"
+                )
+                resp = client.get(em_url, headers={**HEADERS, "Referer": "https://quote.eastmoney.com/"}, timeout=8.0)
+                if resp.status_code == 200:
+                    diff = ((resp.json() or {}).get("data") or {}).get("diff") or []
+                    by_code = {str(item.get("f12")): item for item in diff}
+                    if not cn_list:
+                        for sym, label in [
+                            ("000001", "上证指数"), ("399001", "深证成指"), ("399006", "创业板指"),
+                            ("000300", "沪深300"), ("000688", "科创50"), ("000698", "科创100"),
+                        ]:
+                            it = by_code.get(sym)
+                            if it and float(it.get("f2") or 0) > 0:
+                                cn_list.append({
+                                    "symbol": sym,
+                                    "name": label,
+                                    "price": round(float(it["f2"]), 2),
+                                    "change": round(float(it.get("f4") or 0), 2),
+                                    "change_pct": round(float(it.get("f3") or 0), 2),
+                                    "updated_at": _now_cn().strftime("%m-%d %H:%M"),
+                                })
+                    if not us_list:
+                        for em_sym, sym, label in [("SPX", "INX", "标普500"), ("NDX", "IXIC", "纳斯达克"), ("DJIA", "DJI", "道琼斯")]:
+                            it = by_code.get(em_sym)
+                            if it and float(it.get("f2") or 0) > 0:
+                                us_list.append({
+                                    "symbol": sym,
+                                    "name": label,
+                                    "price": round(float(it["f2"]), 2),
+                                    "change": round(float(it.get("f4") or 0), 2),
+                                    "change_pct": round(float(it.get("f3") or 0), 2),
+                                    "updated_at": _now_cn().strftime("%m-%d %H:%M"),
+                                })
+            except Exception:
+                pass
+
+        # 3. Real-time Domestic Precious Metals (RMB/gram): Shanghai Gold, Silver, Platinum
+        gold_list = _fetch_domestic_metals(client)
+
+        # 4. A-share industry board leaders & laggards
+        boards_up, boards_down = _fetch_em_industry_boards(client)
+
+    sectors.sort(key=lambda x: x["change_pct"], reverse=True)
+
+    res = {
+        "cn": cn_list,
+        "us": us_list,
+        "gold": gold_list,
+        "sectors": sectors,
+        "boards_up": boards_up,
+        "boards_down": boards_down,
+        "fetched_at": _now_cn().strftime("%m-%d %H:%M"),
+        "source": source,
+    }
+    if cn_list or us_list:
+        _INDEX_CACHE["ts"] = now_ts
+        _INDEX_CACHE["data"] = res
+    return res
+
+
+def search_financial_news(query: str, limit: int = 6) -> Dict[str, Any]:
+    """Search live Chinese financial news, policies, and research reports (Eastmoney + Bing News RSS)."""
+    import urllib.parse
+    import xml.etree.ElementTree as ET
+
+    q = (query or "").strip()
+    if not q:
+        return {"query": "", "results": [], "source": "none"}
+
+    limit = max(1, min(10, int(limit or 6)))
+    results: List[Dict[str, str]] = []
+    seen_titles = set()
+
+    def _clean_txt(s: Any) -> str:
+        txt = re.sub(r"<[^>]+>", "", str(s or ""))
+        return re.sub(r"\s+", " ", txt).strip()
+
+    with httpx.Client(timeout=8.0, follow_redirects=True) as client:
+        # 1. Primary: Eastmoney financial news & research digests
+        try:
+            param_obj = {
+                "uid": "",
+                "keyword": q,
+                "type": ["cmsArticleWebOld"],
+                "client": "web",
+                "clientType": "web",
+                "clientVersion": "curr",
+                "param": {
+                    "cmsArticleWebOld": {
+                        "searchScope": "default",
+                        "sort": "default",
+                        "pageIndex": 1,
+                        "pageSize": limit,
+                    }
+                },
+            }
+            em_url = (
+                "https://search-api-web.eastmoney.com/search/jsonp?cb=cb&param="
+                + urllib.parse.quote(json.dumps(param_obj, ensure_ascii=False))
+            )
+            r = client.get(em_url, headers={**HEADERS, "Referer": "https://so.eastmoney.com/"})
+            if r.status_code == 200 and r.text.strip():
+                m = re.match(r"^[^(]*\((.*)\)\s*;?\s*$", r.text.strip(), flags=re.DOTALL)
+                if m:
+                    data = json.loads(m.group(1))
+                    articles = ((data.get("result") or {}).get("cmsArticleWebOld") or [])
+                    for a in articles:
+                        title = _clean_txt(a.get("title"))
+                        if not title or title in seen_titles:
+                            continue
+                        seen_titles.add(title)
+                        content = _clean_txt(a.get("content"))[:220]
+                        results.append(
+                            {
+                                "title": title,
+                                "date": str(a.get("date") or "")[:16],
+                                "summary": content,
+                                "source": "东方财富资讯/研报",
+                                "url": str(a.get("url") or ""),
+                            }
+                        )
+        except Exception:
+            pass
+
+        # 2. Supplement/Fallback: Bing News RSS (covers global macro, Fed, gold, US indices)
+        if len(results) < limit:
+            try:
+                bing_url = f"https://www.bing.com/news/search?q={urllib.parse.quote(q)}&format=rss"
+                r = client.get(bing_url, headers={"User-Agent": HEADERS["User-Agent"]})
+                if r.status_code == 200 and r.text.strip():
+                    root = ET.fromstring(r.text)
+                    for item in root.findall(".//item"):
+                        title = _clean_txt(item.findtext("title"))
+                        if not title or title in seen_titles:
+                            continue
+                        seen_titles.add(title)
+                        desc = _clean_txt(item.findtext("description"))[:200]
+                        pub = _clean_txt(item.findtext("pubDate"))[:25]
+                        results.append(
+                            {
+                                "title": title,
+                                "date": pub,
+                                "summary": desc,
+                                "source": "Bing财经新闻",
+                                "url": _clean_txt(item.findtext("link")),
+                            }
+                        )
+                        if len(results) >= limit:
+                            break
+            except Exception:
+                pass
+
+    return {
+        "query": q,
+        "count": len(results),
+        "fetched_at": _now_cn().strftime("%Y-%m-%d %H:%M"),
+        "results": results[:limit],
+    }
+
+
+_INDEX_PROXY_RULES = [
+    ("科创板100", "sh000698", "科创100", 0.95),
+    ("科创100", "sh000698", "科创100", 0.95),
+    ("科创板50", "sh000688", "科创50", 0.95),
+    ("科创50", "sh000688", "科创50", 0.95),
+    ("创业板", "sz399006", "创业板指", 0.95),
+    ("军工", "sh512660", "军工ETF", 0.95),
+    ("半导体", "sh512480", "半导体ETF", 0.95),
+    ("芯片", "sh512480", "半导体ETF", 0.95),
+    ("沪深300", "sh000300", "沪深300", 0.95),
+    ("中证500", "sh000905", "中证500", 0.95),
+    ("中证1000", "sh000852", "中证1000", 0.95),
+    ("中证红利", "sh000922", "中证红利", 0.95),
+    ("红利", "sh000922", "中证红利", 0.95),
+    ("上证50", "sh000016", "上证50", 0.95),
+    ("北证50", "bj899050", "北证50", 0.95),
+    ("煤炭", "sh515220", "煤炭ETF", 0.95),
+    ("人工智能", "sz159819", "人工智能ETF", 0.95),
+    ("消费电子", "sz159732", "消费电子ETF", 0.95),
+    ("医药", "sh512010", "医药ETF", 0.95),
+    ("光伏", "sh515790", "光伏ETF", 0.95),
+    ("白酒", "sh512690", "酒ETF", 0.95),
+    ("有色", "sh512400", "有色ETF", 0.95),
+    ("通信", "sh515880", "通信ETF", 0.95),
+    ("银行", "sh512800", "银行ETF", 0.95),
+    ("黄金", "sh518880", "黄金ETF", 0.95),
+]
+_FUND_HOLDINGS_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_INTRADAY_EST_CACHE: Dict[str, Any] = {"ts": 0.0, "key": "", "data": {}}
+
+
+def _match_proxy_rule(name: str) -> Optional[Tuple[str, str, float]]:
+    nm = (name or "").upper()
+    for kw, sym, label, ratio in _INDEX_PROXY_RULES:
+        if kw.upper() in nm:
+            return sym, label, ratio
+    return None
+
+
+def _get_fund_stock_profile(client: httpx.Client, code: str) -> Dict[str, Any]:
+    now_ts = time.time()
+    cached = _FUND_HOLDINGS_CACHE.get(code)
+    if cached and (now_ts - cached[0] < 21600):
+        return cached[1]
+    profile: Dict[str, Any] = {"stocks": [], "ratio": 0.85}
+    try:
+        r = client.get(f"https://fund.eastmoney.com/pingzhongdata/{code}.js", headers=HEADERS, timeout=6.0)
+        if r.status_code == 200:
+            m_pos = re.search(r"stockCodesNew\s*=\s*(\[[^\]]*\])", r.text)
+            if m_pos:
+                raw_codes = json.loads(m_pos.group(1))
+                qt_list = []
+                for sc in raw_codes[:10]:
+                    s = str(sc)
+                    if s.startswith("1."):
+                        qt_list.append("sh" + s[2:])
+                    elif s.startswith("0."):
+                        qt_list.append("sz" + s[2:])
+                profile["stocks"] = qt_list
+            m_sp = re.search(r"Data_fundSharesPositions\s*=\s*(\[.*?\]);", r.text, re.S)
+            if m_sp:
+                sp = json.loads(m_sp.group(1))
+                if sp and isinstance(sp[-1], list) and len(sp[-1]) >= 2:
+                    ratio_val = float(sp[-1][1] or 0) / 100.0
+                    if 0.3 <= ratio_val <= 0.98:
+                        profile["ratio"] = ratio_val
+    except Exception:
+        pass
+    _FUND_HOLDINGS_CACHE[code] = (now_ts, profile)
+    return profile
+
+
+def estimate_cn_funds_intraday_batch(holdings: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Estimate intraday % change for cn_fund holdings that do not yet have today's official NAV."""
+    now_cn = _now_cn()
+    hhmm = now_cn.hour * 100 + now_cn.minute
+    if now_cn.weekday() >= 5 or hhmm < 930:
+        return {}
+
+    candidates = [
+        h
+        for h in holdings
+        if h.get("shares", 0) > 0
+        and not h.get("price_is_today")
+        and h.get("market") != "manual"
+        and h.get("category") != "gold"
+        and len("".join(ch for ch in str(h.get("code") or "") if ch.isdigit())) == 6
+    ]
+    if not candidates:
+        return {}
+
+    cache_key = ",".join(sorted(str(h["code"]) for h in candidates))
+    now_ts = time.time()
+    if _INTRADAY_EST_CACHE.get("key") == cache_key and (now_ts - float(_INTRADAY_EST_CACHE.get("ts") or 0.0) < 60.0):
+        return dict(_INTRADAY_EST_CACHE.get("data") or {})
+
+    plan: Dict[str, Dict[str, Any]] = {}
+    all_qt_syms = set()
+    with httpx.Client(timeout=8.0, follow_redirects=True) as client:
+        for h in candidates:
+            code = "".join(ch for ch in str(h["code"]) if ch.isdigit())
+            proxy = _match_proxy_rule(h.get("name") or "")
+            if proxy:
+                sym, label, ratio = proxy
+                plan[code] = {"mode": "proxy", "sym": sym, "label": label, "ratio": ratio}
+                all_qt_syms.add(sym)
+            else:
+                prof = _get_fund_stock_profile(client, code)
+                if prof["stocks"]:
+                    plan[code] = {"mode": "stocks", "stocks": prof["stocks"], "ratio": prof["ratio"]}
+                    all_qt_syms.update(prof["stocks"])
+
+        if not all_qt_syms:
+            return {}
+
+        qt_pct: Dict[str, float] = {}
+        try:
+            sym_str = ",".join(sorted(all_qt_syms))
+            resp = client.get(f"https://qt.gtimg.cn/q={sym_str}", headers=HEADERS, timeout=8.0)
+            if resp.status_code == 200:
+                for line in resp.text.splitlines():
+                    m_var = re.match(r"v_(\w+)=\"([^\"]*)\"", line.strip())
+                    if not m_var:
+                        continue
+                    sym_k, body = m_var.group(1), m_var.group(2)
+                    parts = body.split("~")
+                    if len(parts) > 32:
+                        try:
+                            qt_pct[sym_k] = float(parts[32] or 0)
+                        except ValueError:
+                            pass
+        except Exception:
+            pass
+
+    upd_str = now_cn.strftime("%H:%M")
+    out: Dict[str, Dict[str, Any]] = {}
+    for code, spec in plan.items():
+        if spec["mode"] == "proxy":
+            raw_p = qt_pct.get(spec["sym"])
+            if raw_p is None:
+                continue
+            est_pct = round(raw_p * spec["ratio"], 2)
+            out[code] = {
+                "est_day_pct": est_pct,
+                "est_source": f"盘中估值·跟踪{spec['label']}",
+                "est_updated_at": upd_str,
+            }
+        else:
+            vals = [qt_pct[s] for s in spec["stocks"] if s in qt_pct]
+            if not vals:
+                continue
+            avg_p = sum(vals) / len(vals)
+            est_pct = round(avg_p * spec["ratio"], 2)
+            out[code] = {
+                "est_day_pct": est_pct,
+                "est_source": f"盘中估值·{len(vals)}大重仓股",
+                "est_updated_at": upd_str,
+            }
+
+    if out:
+        _INTRADAY_EST_CACHE["ts"] = now_ts
+        _INTRADAY_EST_CACHE["key"] = cache_key
+        _INTRADAY_EST_CACHE["data"] = out
+    return out

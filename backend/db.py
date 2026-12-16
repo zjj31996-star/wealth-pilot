@@ -1,13 +1,25 @@
 import hashlib
 import hmac
+import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+try:
+    _CN_TZ: Any = ZoneInfo("Asia/Shanghai")
+except Exception:
+    _CN_TZ = timezone(timedelta(hours=8))
+
+
+def _today_cn_str() -> str:
+    return datetime.now(_CN_TZ).strftime("%Y-%m-%d")
 
 from .knowledge_seed import BUILTIN_KNOWLEDGE_CARDS
 
@@ -17,28 +29,51 @@ DB_PATH = DATA_DIR / "wealth.db"
 
 # 4 core asset buckets (pure funds / fixed income / gold — no individual stocks)
 DEFAULT_ALLOCATIONS = [
-    ("cash_fixed", "现金与稳健固收", 40.0, 70.0, "#34d399"),
-    ("broad_index", "宽基与稳健指数", 30.0, 50.0, "#818cf8"),
-    ("sector_theme", "行业与主题基金", 20.0, 30.0, "#fb7185"),
-    ("gold", "黄金避险", 10.0, 20.0, "#fbbf24"),
+    ("cash_fixed", "现金与固收", 40.0, 70.0, "#34d399"),
+    ("broad_index", "宽基指数", 30.0, 50.0, "#818cf8"),
+    ("sector_theme", "行业主题", 20.0, 30.0, "#fb7185"),
+    ("gold", "黄金贵金属", 10.0, 20.0, "#fbbf24"),
 ]
 
 EQUITY_CATEGORIES = {"broad_index", "sector_theme"}
 
 PRESET_SECTORS = [
     "现金固收",
-    "宽基大盘",
+    "大盘宽基",
+    "核心/稳健宽基",
+    "成长宽基(双创)",
+    "国防军工",
+    "PCB/算力电子",
+    "黄金贵金属",
     "红利低波",
     "能源",
-    "PCB/算力电子",
     "有色资源",
-    "黄金贵金属",
     "医药健康",
     "消费",
     "新能源",
-    "军工",
     "其他主题",
 ]
+
+
+def _normalize_sub_tags(raw: str) -> str:
+    parts = [p.strip() for p in re.split(r"[,，、;；]+", str(raw or "")) if p.strip()]
+    seen = []
+    for p in parts:
+        if p not in seen:
+            seen.append(p)
+    return ",".join(seen)
+
+
+def clean_asset_name(name: str, code: str = "") -> str:
+    """Strip redundant trailing code parentheses like '光伏ETF（515790）' -> '光伏ETF'."""
+    txt = (name or "").strip()
+    if not txt:
+        return txt
+    c = (code or "").strip().upper()
+    if c:
+        txt = re.sub(rf"[\s]*[（(]\s*{re.escape(c)}\s*[)）]\s*$", "", txt, flags=re.IGNORECASE).strip()
+    txt = re.sub(r"[\s]*[（(]\s*\d{6}\s*[)）]\s*$", "", txt).strip()
+    return txt or (name or "").strip()
 
 
 def _hash_password(password: str, salt: Optional[str] = None) -> str:
@@ -107,6 +142,7 @@ def init_db() -> None:
                 avg_cost REAL NOT NULL DEFAULT 0.0,
                 current_price REAL NOT NULL DEFAULT 0.0,
                 prev_price REAL NOT NULL DEFAULT 0.0,
+                official_day_pct REAL,
                 price_updated_at TEXT NOT NULL DEFAULT '',
                 thesis TEXT NOT NULL DEFAULT '',
                 stop_profit_pct REAL,
@@ -258,10 +294,33 @@ def init_db() -> None:
                 content TEXT NOT NULL,
                 has_image INTEGER NOT NULL DEFAULT 0,
                 tool_events_json TEXT NOT NULL DEFAULT '[]',
+                usage_json TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+            );
+
+            CREATE TABLE IF NOT EXISTS ai_jobs (
+                id TEXT PRIMARY KEY,
+                user_msg_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'processing',
+                error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
             );
             """
         )
+
+        # Lightweight schema migration for existing DBs
+        ai_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ai_messages)").fetchall()}
+        if "usage_json" not in ai_cols:
+            conn.execute("ALTER TABLE ai_messages ADD COLUMN usage_json TEXT NOT NULL DEFAULT '{}'")
+        h_cols = {r["name"] for r in conn.execute("PRAGMA table_info(holdings)").fetchall()}
+        if "official_day_pct" not in h_cols:
+            conn.execute("ALTER TABLE holdings ADD COLUMN official_day_pct REAL")
+        if "sub_tags" not in h_cols:
+            conn.execute("ALTER TABLE holdings ADD COLUMN sub_tags TEXT NOT NULL DEFAULT ''")
+        tx_cols = {r["name"] for r in conn.execute("PRAGMA table_info(transactions)").fetchall()}
+        if "import_source" not in tx_cols:
+            conn.execute("ALTER TABLE transactions ADD COLUMN import_source TEXT NOT NULL DEFAULT 'manual'")
 
         # Default settings
         default_pwd = os.getenv("WEALTH_PASSWORD", "123456")
@@ -273,6 +332,7 @@ def init_db() -> None:
             "monthly_budget": "2000",
             "risk_max_equity_pct": "50",
             "single_sector_max_pct": "15",
+            "track_cash": "0",
             "investor_goal": "认知涨一格、仓位进一格：先打稳固收与宽基底座，学懂板块规律后再分批配置行业基金",
             "ai_provider": "gemini",
             "ai_api_key": "",
@@ -280,6 +340,13 @@ def init_db() -> None:
             "ai_base_url": "https://generativelanguage.googleapis.com/v1beta",
             "ai_proxy_url": "http://127.0.0.1:18080",
             "ai_write_mode": "safe",
+            "ai_usage_prompt_tokens": "0",
+            "ai_usage_completion_tokens": "0",
+            "ai_usage_total_tokens": "0",
+            "ai_usage_calls": "0",
+            "ai_usage_turns": "0",
+            "ai_usage_last_model": "",
+            "ai_usage_reset_at": "",
         }
         for k, v in defaults.items():
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
@@ -292,6 +359,54 @@ def init_db() -> None:
                 """,
                 (cat, label, target_pct, max_pct, color),
             )
+            conn.execute(
+                "UPDATE allocation_targets SET label=? WHERE category=? AND label IN ('现金与稳健固收', '宽基与稳健指数', '行业与主题基金', '黄金避险')",
+                (label, cat),
+            )
+
+        # Idempotent cleanup of legacy metadata pollution & duplicate code suffixes
+        conn.execute(
+            """
+            UPDATE transactions
+            SET import_source = CASE WHEN import_source='manual' THEN 'ocr_import' ELSE import_source END,
+                reason = ''
+            WHERE reason LIKE '由%核对入账' OR reason = 'AI 助手直接入账'
+            """
+        )
+        for wr in conn.execute("SELECT id, name, code FROM watchlist").fetchall():
+            cleaned = clean_asset_name(wr["name"], wr["code"])
+            if cleaned != wr["name"]:
+                conn.execute("UPDATE watchlist SET name=? WHERE id=?", (cleaned, wr["id"]))
+        for hr in conn.execute("SELECT id, name, code, sector, sub_tags, thesis FROM holdings").fetchall():
+            cleaned = clean_asset_name(hr["name"], hr["code"])
+            new_sector = "国防军工" if hr["sector"] == "军工" else hr["sector"]
+            new_sub = hr["sub_tags"] or ""
+            if hr["code"] == "018178" and not new_sub:
+                new_sub = "偏半导体"
+            elif hr["code"] == "001701" and not new_sub:
+                new_sub = "主动混合"
+            new_thesis = hr["thesis"] or ""
+            if any(
+                new_thesis.startswith(prefix)
+                for prefix in (
+                    "从京东黄金截图导入",
+                    "2026-12-10 买入",
+                    "2026-12-11 周五买入",
+                    "上周五买入的宽基指数定投试水",
+                    "主动混合，偏科技/PCB方向",
+                )
+            ):
+                new_thesis = ""
+            if (
+                cleaned != hr["name"]
+                or new_sector != hr["sector"]
+                or new_sub != (hr["sub_tags"] or "")
+                or new_thesis != (hr["thesis"] or "")
+            ):
+                conn.execute(
+                    "UPDATE holdings SET name=?, sector=?, sub_tags=?, thesis=? WHERE id=?",
+                    (cleaned, new_sector, new_sub, new_thesis, hr["id"]),
+                )
 
         # Seed built-in knowledge cards (idempotent via slug)
         for card in BUILTIN_KNOWLEDGE_CARDS:
@@ -348,14 +463,133 @@ def _mask_secret(val: str) -> str:
     return val[:4] + "****" + val[-4:]
 
 
+def _default_ai_profiles() -> Dict[str, Dict[str, Any]]:
+    cur_provider = get_setting("ai_provider", "openai")
+    cur_model = get_setting("ai_model", "glm-5.3-flash")
+    cur_base = get_setting("ai_base_url", "https://open.bigmodel.cn/api/paas/v4")
+    cur_key = get_setting("ai_api_key", "")
+    cur_proxy = get_setting("ai_proxy_url", "")
+    return {
+        "slot1": {
+            "label": "方案 1 · 日常极速",
+            "provider": cur_provider,
+            "model": cur_model,
+            "base_url": cur_base,
+            "api_key": cur_key,
+            "proxy_url": cur_proxy,
+        },
+        "slot2": {
+            "label": "方案 2 · DeepSeek / 深度主力",
+            "provider": "openai",
+            "model": "deepseek-chat",
+            "base_url": "https://api.deepseek.com/v1",
+            "api_key": "",
+            "proxy_url": "",
+        },
+    }
+
+
+def get_ai_profiles_raw() -> Dict[str, Dict[str, Any]]:
+    raw = get_setting("ai_profiles_json", "")
+    defaults = _default_ai_profiles()
+    if not raw:
+        set_setting("ai_profiles_json", json.dumps(defaults, ensure_ascii=False))
+        if not get_setting("ai_active_slot", ""):
+            set_setting("ai_active_slot", "slot1")
+        return defaults
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return defaults
+    except Exception:
+        return defaults
+    out: Dict[str, Dict[str, Any]] = {}
+    for slot in ("slot1", "slot2"):
+        base_slot = dict(defaults[slot])
+        if isinstance(parsed.get(slot), dict):
+            for k in ("label", "provider", "model", "base_url", "api_key", "proxy_url"):
+                if parsed[slot].get(k) is not None:
+                    base_slot[k] = str(parsed[slot][k])
+        out[slot] = base_slot
+    return out
+
+
+def get_ai_profiles_public() -> Dict[str, Dict[str, Any]]:
+    raw = get_ai_profiles_raw()
+    pub: Dict[str, Dict[str, Any]] = {}
+    for slot, cfg in raw.items():
+        k = cfg.get("api_key", "")
+        pub[slot] = {
+            "label": cfg.get("label") or slot,
+            "provider": cfg.get("provider") or "openai",
+            "model": cfg.get("model") or "",
+            "base_url": cfg.get("base_url") or "",
+            "proxy_url": cfg.get("proxy_url") or "",
+            "api_key_configured": bool(k),
+            "api_key_masked": _mask_secret(k),
+        }
+    return pub
+
+
+def _apply_ai_profile_to_active(slot: str, cfg: Dict[str, Any]) -> None:
+    set_setting("ai_active_slot", slot)
+    if cfg.get("provider") in ("gemini", "openai"):
+        set_setting("ai_provider", cfg["provider"])
+    set_setting("ai_model", (cfg.get("model") or "").strip())
+    set_setting("ai_base_url", (cfg.get("base_url") or "").strip())
+    set_setting("ai_api_key", (cfg.get("api_key") or "").strip())
+    set_setting("ai_proxy_url", (cfg.get("proxy_url") or "").strip())
+
+
+def save_ai_profile(slot: str, data: Dict[str, Any], activate: bool = True) -> Dict[str, Any]:
+    if slot not in ("slot1", "slot2"):
+        raise ValueError("AI 方案仅支持 slot1 或 slot2")
+    profiles = get_ai_profiles_raw()
+    cur = dict(profiles[slot])
+    if data.get("label") is not None and str(data["label"]).strip():
+        cur["label"] = str(data["label"]).strip()
+    if data.get("provider") in ("gemini", "openai"):
+        cur["provider"] = data["provider"]
+    if data.get("model") is not None and str(data["model"]).strip():
+        cur["model"] = str(data["model"]).strip()
+    if data.get("base_url") is not None:
+        cur["base_url"] = str(data["base_url"]).strip()
+    if data.get("proxy_url") is not None:
+        cur["proxy_url"] = str(data["proxy_url"]).strip()
+    if data.get("api_key") is not None and str(data["api_key"]).strip():
+        cur["api_key"] = str(data["api_key"]).strip()
+    profiles[slot] = cur
+    set_setting("ai_profiles_json", json.dumps(profiles, ensure_ascii=False))
+    active_slot = get_setting("ai_active_slot", "slot1")
+    if activate or active_slot == slot:
+        _apply_ai_profile_to_active(slot, cur)
+    return get_all_settings_public()
+
+
+def switch_ai_profile(slot: str) -> Dict[str, Any]:
+    if slot not in ("slot1", "slot2"):
+        raise ValueError("AI 方案仅支持 slot1 或 slot2")
+    profiles = get_ai_profiles_raw()
+    cfg = profiles[slot]
+    _apply_ai_profile_to_active(slot, cfg)
+    return get_all_settings_public()
+
+
 def get_all_settings_public() -> Dict[str, Any]:
     ai_key = get_setting("ai_api_key", "")
+    active_slot = get_setting("ai_active_slot", "slot1")
+    if active_slot not in ("slot1", "slot2"):
+        active_slot = "slot1"
+    thinking_mode = get_setting("ai_thinking_mode", "fast")
+    if thinking_mode not in ("fast", "deep"):
+        thinking_mode = "fast"
     return {
         "password_is_default": get_setting("password_is_default", "1") == "1",
         "api_key": get_setting("api_key", ""),
         "monthly_budget": float(get_setting("monthly_budget", "2000")),
         "risk_max_equity_pct": float(get_setting("risk_max_equity_pct", "50")),
         "single_sector_max_pct": float(get_setting("single_sector_max_pct", "15")),
+        "track_cash": get_setting("track_cash", "0") == "1",
         "investor_goal": get_setting("investor_goal", ""),
         "preset_sectors": PRESET_SECTORS,
         "ai_provider": get_setting("ai_provider", "gemini"),
@@ -365,7 +599,77 @@ def get_all_settings_public() -> Dict[str, Any]:
         "ai_base_url": get_setting("ai_base_url", "https://generativelanguage.googleapis.com/v1beta"),
         "ai_proxy_url": get_setting("ai_proxy_url", "http://127.0.0.1:18080"),
         "ai_write_mode": get_setting("ai_write_mode", "safe"),
+        "ai_thinking_mode": thinking_mode,
+        "ai_active_slot": active_slot,
+        "ai_profiles": get_ai_profiles_public(),
+        "ai_usage": get_ai_usage_stats(),
     }
+
+
+def get_ai_usage_stats() -> Dict[str, Any]:
+    """Return cumulative AI token usage counters stored in settings."""
+    def _int(key: str) -> int:
+        try:
+            return int(float(get_setting(key, "0") or 0))
+        except ValueError:
+            return 0
+
+    return {
+        "prompt_tokens": _int("ai_usage_prompt_tokens"),
+        "completion_tokens": _int("ai_usage_completion_tokens"),
+        "total_tokens": _int("ai_usage_total_tokens"),
+        "calls": _int("ai_usage_calls"),
+        "turns": _int("ai_usage_turns"),
+        "last_model": get_setting("ai_usage_last_model", ""),
+        "reset_at": get_setting("ai_usage_reset_at", ""),
+    }
+
+
+def record_ai_usage(usage: Dict[str, Any], is_turn: bool = True) -> None:
+    """Atomically increment cumulative AI token usage counters."""
+    prompt_inc = max(0, int(usage.get("prompt_tokens") or 0))
+    comp_inc = max(0, int(usage.get("completion_tokens") or 0))
+    total_inc = max(0, int(usage.get("total_tokens") or (prompt_inc + comp_inc)))
+    calls_inc = max(0, int(usage.get("calls") or 0))
+    turns_inc = 1 if is_turn else 0
+    model_name = str(usage.get("model") or "").strip()
+
+    with get_conn() as conn:
+        def _add(key: str, delta: int) -> None:
+            if delta <= 0:
+                return
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            cur = int(float(row["value"] or 0)) if row else 0
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, str(cur + delta)),
+            )
+
+        _add("ai_usage_prompt_tokens", prompt_inc)
+        _add("ai_usage_completion_tokens", comp_inc)
+        _add("ai_usage_total_tokens", total_inc)
+        _add("ai_usage_calls", calls_inc)
+        _add("ai_usage_turns", turns_inc)
+        if model_name:
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ("ai_usage_last_model", model_name),
+            )
+
+
+def reset_ai_usage_stats() -> Dict[str, Any]:
+    """Reset cumulative AI token usage counters to zero."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    for k, v in (
+        ("ai_usage_prompt_tokens", "0"),
+        ("ai_usage_completion_tokens", "0"),
+        ("ai_usage_total_tokens", "0"),
+        ("ai_usage_calls", "0"),
+        ("ai_usage_turns", "0"),
+        ("ai_usage_reset_at", now_str),
+    ):
+        set_setting(k, v)
+    return get_ai_usage_stats()
 
 
 def list_ai_messages(limit: int = 40) -> List[Dict[str, Any]]:
@@ -377,11 +681,17 @@ def list_ai_messages(limit: int = 40) -> List[Dict[str, Any]]:
         return [dict(r) for r in rows]
 
 
-def append_ai_message(role: str, content: str, has_image: bool = False, tool_events_json: str = "[]") -> Dict[str, Any]:
+def append_ai_message(
+    role: str,
+    content: str,
+    has_image: bool = False,
+    tool_events_json: str = "[]",
+    usage_json: str = "{}",
+) -> Dict[str, Any]:
     with get_conn() as conn:
         cur = conn.execute(
-            "INSERT INTO ai_messages(role, content, has_image, tool_events_json) VALUES (?, ?, ?, ?)",
-            (role, content, 1 if has_image else 0, tool_events_json),
+            "INSERT INTO ai_messages(role, content, has_image, tool_events_json, usage_json) VALUES (?, ?, ?, ?, ?)",
+            (role, content, 1 if has_image else 0, tool_events_json, usage_json),
         )
         return dict(conn.execute("SELECT * FROM ai_messages WHERE id = ?", (cur.lastrowid,)).fetchone())
 
@@ -389,6 +699,55 @@ def append_ai_message(role: str, content: str, has_image: bool = False, tool_eve
 def clear_ai_messages() -> None:
     with get_conn() as conn:
         conn.execute("DELETE FROM ai_messages")
+
+
+def create_ai_job(job_id: str, user_msg_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO ai_jobs(id, user_msg_id, status, error, updated_at) VALUES (?, ?, 'processing', '', datetime('now', 'localtime'))",
+            (job_id, user_msg_id),
+        )
+
+
+def finish_ai_job(job_id: str, status: str = "done", error: str = "") -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE ai_jobs SET status = ?, error = ?, updated_at = datetime('now', 'localtime') WHERE id = ?",
+            (status, error[:500], job_id),
+        )
+
+
+def recover_interrupted_ai_jobs() -> int:
+    """Mark any in-flight AI jobs interrupted by a server restart as failed and notify the chat feed."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, user_msg_id FROM ai_jobs WHERE status = 'processing' ORDER BY created_at ASC"
+        ).fetchall()
+        if not rows:
+            return 0
+        for r in rows:
+            conn.execute(
+                "UPDATE ai_jobs SET status = 'failed', error = '服务重启导致后台任务中断', updated_at = datetime('now', 'localtime') WHERE id = ?",
+                (r["id"],),
+            )
+        conn.execute(
+            "INSERT INTO ai_messages(role, content, has_image, tool_events_json, usage_json) VALUES ('assistant', ?, 0, '[]', '{}')",
+            ("⚠️ 云端服务刚才重启更新，上一条正在后台处理的消息被中断，请重新发送。",),
+        )
+        return len(rows)
+
+
+def get_ai_jobs_status() -> Dict[str, Any]:
+    with get_conn() as conn:
+        active = conn.execute("SELECT COUNT(*) FROM ai_jobs WHERE status = 'processing'").fetchone()[0]
+        last_err_row = conn.execute(
+            "SELECT error FROM ai_jobs WHERE status = 'failed' AND error != '' ORDER BY updated_at DESC LIMIT 1"
+        ).fetchone()
+        return {
+            "processing": active > 0,
+            "active_count": int(active),
+            "last_error": str(last_err_row["error"]) if last_err_row else "",
+        }
 
 
 # ---------- Accounts ----------
@@ -466,6 +825,42 @@ def list_holdings() -> List[Dict[str, Any]]:
             ORDER BY (h.shares * h.current_price) DESC, h.id DESC
             """
         ).fetchall()
+        today_cn = _today_cn_str()
+        try:
+            today_date = date.fromisoformat(today_cn)
+        except ValueError:
+            today_date = date.today()
+
+        # Precompute FIFO open lots per holding_id for objective holding days & 7-day redemption fee tracking
+        tx_rows = conn.execute(
+            """
+            SELECT holding_id, trade_date, action, shares
+            FROM transactions
+            WHERE holding_id IS NOT NULL AND action IN ('buy', 'sell') AND shares > 0
+            ORDER BY trade_date ASC, id ASC
+            """
+        ).fetchall()
+        fifo_lots: Dict[int, List[List[Any]]] = {}
+        for tr in tx_rows:
+            hid = int(tr["holding_id"])
+            sh = float(tr["shares"])
+            if tr["action"] == "buy":
+                try:
+                    dt_obj = date.fromisoformat(str(tr["trade_date"])[:10])
+                except ValueError:
+                    dt_obj = today_date
+                fifo_lots.setdefault(hid, []).append([dt_obj, sh])
+            elif tr["action"] == "sell":
+                lots = fifo_lots.get(hid) or []
+                rem = sh
+                while rem > 1e-6 and lots:
+                    if lots[0][1] <= rem + 1e-6:
+                        rem -= lots[0][1]
+                        lots.pop(0)
+                    else:
+                        lots[0][1] -= rem
+                        rem = 0.0
+
         items = []
         for r in rows:
             d = dict(r)
@@ -473,22 +868,68 @@ def list_holdings() -> List[Dict[str, Any]]:
             cost_val = d["shares"] * d["avg_cost"]
             pnl = mv - cost_val
             pnl_pct = (pnl / cost_val * 100.0) if cost_val > 0 else 0.0
-            day_pnl = (
+            price_date = str(d.get("price_updated_at") or "").strip()[:10]
+            price_is_today = price_date == today_cn
+            raw_day_pnl = (
                 d["shares"] * (d["current_price"] - d["prev_price"])
                 if d["prev_price"] and d["prev_price"] > 0
                 else 0.0
             )
-            day_pct = (
-                (d["current_price"] - d["prev_price"]) / d["prev_price"] * 100.0
-                if d["prev_price"] and d["prev_price"] > 0
-                else 0.0
-            )
+            if d.get("official_day_pct") is not None:
+                raw_day_pct = float(d["official_day_pct"])
+            else:
+                raw_day_pct = (
+                    (d["current_price"] - d["prev_price"]) / d["prev_price"] * 100.0
+                    if d["prev_price"] and d["prev_price"] > 0
+                    else 0.0
+                )
+            lots = fifo_lots.get(int(d["id"])) or []
+            if lots and d["shares"] > 0:
+                first_dt = lots[0][0]
+                holding_days: Optional[int] = max(0, (today_date - first_dt).days)
+                first_buy_date: Optional[str] = first_dt.isoformat()
+                free_7d = 0.0
+                locked_7d = 0.0
+                next_free_dt: Optional[date] = None
+                for lot_dt, lot_sh in lots:
+                    if (today_date - lot_dt).days >= 7:
+                        free_7d += lot_sh
+                    else:
+                        locked_7d += lot_sh
+                        unlock_dt = lot_dt + timedelta(days=7)
+                        if next_free_dt is None or unlock_dt < next_free_dt:
+                            next_free_dt = unlock_dt
+                # Cap free/locked sum to actual holding shares in case of manual edits
+                lot_total = free_7d + locked_7d
+                if lot_total > 0 and abs(lot_total - d["shares"]) > 0.01:
+                    scale = d["shares"] / lot_total
+                    free_7d *= scale
+                    locked_7d *= scale
+                free_7d_shares = round(free_7d, 2)
+                locked_7d_shares = round(locked_7d, 2)
+                next_free_7d_date = next_free_dt.isoformat() if next_free_dt else None
+            else:
+                holding_days = None
+                first_buy_date = None
+                free_7d_shares = 0.0
+                locked_7d_shares = 0.0
+                next_free_7d_date = None
+
             d["market_value"] = round(mv, 2)
             d["cost_value"] = round(cost_val, 2)
             d["unrealized_pnl"] = round(pnl, 2)
             d["unrealized_pnl_pct"] = round(pnl_pct, 2)
-            d["day_pnl"] = round(day_pnl, 2)
-            d["day_pct"] = round(day_pct, 2)
+            d["price_date"] = price_date
+            d["price_is_today"] = price_is_today
+            d["latest_day_pnl"] = round(raw_day_pnl, 2)
+            d["latest_day_pct"] = round(raw_day_pct, 2)
+            d["day_pnl"] = round(raw_day_pnl, 2) if price_is_today else 0.0
+            d["day_pct"] = round(raw_day_pct, 2) if price_is_today else 0.0
+            d["holding_days"] = holding_days
+            d["first_buy_date"] = first_buy_date
+            d["free_7d_shares"] = free_7d_shares
+            d["locked_7d_shares"] = locked_7d_shares
+            d["next_free_7d_date"] = next_free_7d_date
             items.append(d)
         return items
 
@@ -505,9 +946,12 @@ def create_or_get_holding(
     thesis: str = "",
     stop_profit_pct: Optional[float] = None,
     stop_loss_pct: Optional[float] = None,
+    sub_tags: str = "",
 ) -> Dict[str, Any]:
     clean_code = code.strip().upper()
+    clean_name = clean_asset_name(name, clean_code)
     clean_sector = sector.strip() or "其他主题"
+    clean_sub = _normalize_sub_tags(sub_tags)
     clean_unit = "克" if unit_label == "克" else "份"
     with get_conn() as conn:
         existing = conn.execute(
@@ -519,15 +963,16 @@ def create_or_get_holding(
         cur = conn.execute(
             """
             INSERT INTO holdings(
-                code, name, category, sector, market, unit_label, account_id,
+                code, name, category, sector, sub_tags, market, unit_label, account_id,
                 shares, avg_cost, current_price, prev_price, thesis, stop_profit_pct, stop_loss_pct
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)
             """,
             (
                 clean_code,
-                name.strip(),
+                clean_name,
                 category,
                 clean_sector,
+                clean_sub,
                 market,
                 clean_unit,
                 account_id,
@@ -546,6 +991,7 @@ def update_holding_meta(
     name: Optional[str] = None,
     category: Optional[str] = None,
     sector: Optional[str] = None,
+    sub_tags: Optional[str] = None,
     market: Optional[str] = None,
     unit_label: Optional[str] = None,
     shares: Optional[float] = None,
@@ -561,25 +1007,30 @@ def update_holding_meta(
             raise ValueError("持仓标的不存在")
         new_price = current_price if current_price is not None else row["current_price"]
         new_prev = row["current_price"] if (current_price is not None and row["current_price"] > 0) else row["prev_price"]
-        price_ts = datetime.now().strftime("%Y-%m-%d %H:%M") if current_price is not None else row["price_updated_at"]
+        new_official_pct = None if current_price is not None else row["official_day_pct"]
+        price_ts = _today_cn_str() + " " + datetime.now(_CN_TZ).strftime("%H:%M") if current_price is not None else row["price_updated_at"]
+        clean_name = clean_asset_name(name, row["code"]) if name is not None else row["name"]
+        clean_sub = _normalize_sub_tags(sub_tags) if sub_tags is not None else (row["sub_tags"] or "")
         conn.execute(
             """
             UPDATE holdings
-            SET name=?, category=?, sector=?, market=?, unit_label=?, shares=?, avg_cost=?,
-                current_price=?, prev_price=?, price_updated_at=?, thesis=?,
+            SET name=?, category=?, sector=?, sub_tags=?, market=?, unit_label=?, shares=?, avg_cost=?,
+                current_price=?, prev_price=?, official_day_pct=?, price_updated_at=?, thesis=?,
                 stop_profit_pct=?, stop_loss_pct=?, updated_at=datetime('now', 'localtime')
             WHERE id=?
             """,
             (
-                name.strip() if name is not None else row["name"],
+                clean_name,
                 category if category is not None else row["category"],
                 sector.strip() if sector is not None else row["sector"],
+                clean_sub,
                 market if market is not None else row["market"],
                 unit_label if unit_label is not None else row["unit_label"],
                 round(float(shares), 6) if shares is not None else row["shares"],
                 round(float(avg_cost), 6) if avg_cost is not None else row["avg_cost"],
                 new_price,
                 new_prev,
+                new_official_pct,
                 price_ts,
                 thesis.strip() if thesis is not None else row["thesis"],
                 stop_profit_pct if stop_profit_pct is not None else row["stop_profit_pct"],
@@ -717,6 +1168,8 @@ def update_draft(draft_id: int, patch: Dict[str, Any]) -> Dict[str, Any]:
         "fee", "as_new_principal", "reason", "emotion", "raw_note",
     }
     updates = {k: v for k, v in patch.items() if k in allowed and v is not None}
+    if "name" in updates:
+        updates["name"] = clean_asset_name(str(updates["name"]), str(updates.get("code") or ""))
     with get_conn() as conn:
         if updates:
             set_clause = ", ".join(f"{k}=?" for k in updates.keys())
@@ -796,6 +1249,7 @@ def record_transaction(
     reason: str = "",
     emotion: str = "calm",
     lesson: str = "",
+    import_source: str = "manual",
 ) -> Dict[str, Any]:
     valid_actions = {"deposit", "withdraw", "buy", "sell", "dividend", "interest"}
     if action not in valid_actions:
@@ -889,8 +1343,8 @@ def record_transaction(
             """
             INSERT INTO transactions(
                 trade_date, holding_id, account_id, action, amount, shares, price,
-                fee, as_new_principal, realized_pnl, reason, emotion, lesson
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                fee, as_new_principal, realized_pnl, reason, emotion, lesson, import_source
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 trade_date,
@@ -906,6 +1360,7 @@ def record_transaction(
                 reason.strip(),
                 emotion,
                 lesson.strip(),
+                (import_source or "manual").strip(),
             ),
         )
         return dict(conn.execute("SELECT * FROM transactions WHERE id = ?", (cur.lastrowid,)).fetchone())
@@ -1075,6 +1530,8 @@ def list_watchlist() -> List[Dict[str, Any]]:
 
 
 def create_watchlist_item(data: Dict[str, Any]) -> Dict[str, Any]:
+    clean_code = (data.get("code") or "").strip().upper()
+    clean_name = clean_asset_name(data["name"], clean_code)
     with get_conn() as conn:
         cur = conn.execute(
             """
@@ -1086,8 +1543,8 @@ def create_watchlist_item(data: Dict[str, Any]) -> Dict[str, Any]:
             """,
             (
                 data["sector"].strip(),
-                (data.get("code") or "").strip().upper(),
-                data["name"].strip(),
+                clean_code,
+                clean_name,
                 data.get("category") or "sector_theme",
                 data.get("market") or "cn_fund",
                 data.get("cycle_type") or "成长景气",
@@ -1114,6 +1571,8 @@ def update_watchlist_item(item_id: int, patch: Dict[str, Any]) -> Dict[str, Any]
         "step_card_done", "step_risk_checked", "step_checklist_done", "status",
     }
     updates = {k: v for k, v in patch.items() if k in allowed and v is not None}
+    if "name" in updates:
+        updates["name"] = clean_asset_name(str(updates["name"]), str(updates.get("code") or ""))
     if not updates:
         with get_conn() as conn:
             row = conn.execute("SELECT * FROM watchlist WHERE id = ?", (item_id,)).fetchone()
@@ -1211,7 +1670,7 @@ def approve_draft(draft_id: int, overrides: Optional[Dict[str, Any]] = None) -> 
             account_id=acc_id,
             unit_label=d["unit_label"],
             current_price=float(d["price"] or 0.0),
-            thesis=d["reason"],
+            thesis="",
         )
         holding_id = h["id"]
 
@@ -1225,8 +1684,9 @@ def approve_draft(draft_id: int, overrides: Optional[Dict[str, Any]] = None) -> 
         price=float(d["price"] or 0.0),
         fee=float(d["fee"] or 0.0),
         as_new_principal=bool(d["as_new_principal"]),
-        reason=d["reason"] or f"由{d['source']}核对入账",
+        reason=(d["reason"] or "").strip(),
         emotion=d["emotion"] or "calm",
+        import_source=(d["source"] or "ocr_import").strip(),
     )
     with get_conn() as conn:
         conn.execute("UPDATE tx_drafts SET status='approved' WHERE id=?", (draft_id,))

@@ -18,6 +18,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from backend.ai_agent import test_ai_connection
 from backend.analytics import (
     compute_portfolio_summary,
     export_ai_analysis_bundle,
@@ -129,7 +130,8 @@ def main() -> None:
     h_add.add_argument("--name", required=True)
     h_add.add_argument("--account", required=True, help="账户ID或账户名称")
     h_add.add_argument("--category", default="broad_index", choices=["cash_fixed", "broad_index", "sector_theme", "gold"])
-    h_add.add_argument("--sector", default="宽基大盘")
+    h_add.add_argument("--sector", default="成长宽基(双创)")
+    h_add.add_argument("--sub-tags", default="")
     h_add.add_argument("--market", default="cn_fund", choices=["cn_fund", "cn_etf", "manual"])
     h_add.add_argument("--unit", default="份", choices=["份", "克"])
     h_add.add_argument("--shares", type=float, default=0.0)
@@ -144,6 +146,7 @@ def main() -> None:
     h_edit.add_argument("--name")
     h_edit.add_argument("--category", choices=["cash_fixed", "broad_index", "sector_theme", "gold"])
     h_edit.add_argument("--sector")
+    h_edit.add_argument("--sub-tags")
     h_edit.add_argument("--market", choices=["cn_fund", "cn_etf", "manual"])
     h_edit.add_argument("--unit", choices=["份", "克"])
     h_edit.add_argument("--shares", type=float)
@@ -265,6 +268,13 @@ def main() -> None:
     cfg_set.add_argument("--max-equity-pct", type=float)
     cfg_set.add_argument("--max-sector-pct", type=float)
     cfg_set.add_argument("--goal")
+    cfg_set.add_argument("--ai-provider", choices=["gemini", "openai"])
+    cfg_set.add_argument("--ai-model")
+    cfg_set.add_argument("--ai-base-url")
+    cfg_set.add_argument("--ai-api-key")
+    cfg_set.add_argument("--ai-proxy-url")
+    cfg_set.add_argument("--ai-write-mode", choices=["safe", "auto"])
+    cfg_sub.add_parser("ai-test", help="测试当前 AI 模型连通并返回上游实际模型名")
     cfg_alloc = cfg_sub.add_parser("set-allocations")
     cfg_alloc.add_argument("--json", required=True, help='[{"category":"cash_fixed","target_pct":40,"max_pct":70}, ...]')
 
@@ -363,6 +373,7 @@ def main() -> None:
                 name=args.name,
                 category=args.category,
                 sector=args.sector,
+                sub_tags=args.sub_tags,
                 market=args.market,
                 account_id=acc_id,
                 unit_label=args.unit,
@@ -382,6 +393,7 @@ def main() -> None:
                 name=args.name,
                 category=args.category,
                 sector=args.sector,
+                sub_tags=args.sub_tags,
                 market=args.market,
                 unit_label=args.unit,
                 shares=args.shares,
@@ -538,8 +550,22 @@ def main() -> None:
                 set_setting("single_sector_max_pct", str(args.max_sector_pct))
             if args.goal is not None:
                 set_setting("investor_goal", args.goal)
+            if args.ai_provider is not None:
+                set_setting("ai_provider", args.ai_provider)
+            if args.ai_model is not None:
+                set_setting("ai_model", args.ai_model.strip())
+            if args.ai_base_url is not None:
+                set_setting("ai_base_url", args.ai_base_url.strip())
+            if args.ai_api_key is not None and args.ai_api_key.strip():
+                set_setting("ai_api_key", args.ai_api_key.strip())
+            if args.ai_proxy_url is not None:
+                set_setting("ai_proxy_url", args.ai_proxy_url.strip())
+            if args.ai_write_mode is not None:
+                set_setting("ai_write_mode", args.ai_write_mode)
             _after_write()
             _out(get_all_settings_public())
+        elif args.cmd == "ai-test":
+            _out(test_ai_connection())
         elif args.cmd == "set-allocations":
             _pre_backup("alloc_set", do_bk)
             res = save_allocation_targets(_load_json_arg(args.json))
