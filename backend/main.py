@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from .ai_agent import get_ai_job_status, start_ai_chat_job, test_ai_connection
 from .analytics import (
     compute_portfolio_summary,
+    build_external_ai_prompt,
     export_ai_analysis_bundle,
     record_today_snapshot,
     simulate_incremental_rebalance,
@@ -1105,105 +1106,13 @@ def _extract_json_payload(raw_text: str) -> Any:
 
 
 @app.get("/api/ai/external-prompt", dependencies=[Depends(require_auth)])
-def api_external_ai_prompt(topic: str = "") -> Dict[str, Any]:
-    summary = compute_portfolio_summary()
+def api_external_ai_prompt(
+    mode: str = "",
+    topic: str = "",
+    budget: Optional[float] = None,
+) -> Dict[str, Any]:
     holdings = _enrich_holdings_intraday([h for h in list_holdings() if h["shares"] > 0])
-    watchlist = list_watchlist()
-
-    confirmed_cnt = sum(1 for h in holdings if h.get("price_is_today"))
-    est_cnt = sum(1 for h in holdings if h.get("est_day_pct") is not None)
-    nav_status = f"官方已确认 {confirmed_cnt}/{len(holdings)}" + (f"（含盘中估值 {est_cnt} 只）" if est_cnt > 0 else "")
-    total_assets = max(0.0, float(summary.get("total_assets") or 0.0))
-    total_label = "总资产" if summary.get("track_cash") else "当前在投总市值"
-
-    h_rows = []
-    for h in holdings:
-        weight = (float(h["market_value"]) / total_assets * 100.0) if total_assets > 0 else 0.0
-        nav_note = (
-            f"官方{h['price_date'][5:]}"
-            if h.get("price_is_today")
-            else (
-                f"昨收{h['price_date'][5:]}·盘中估{h['est_day_pct']:+.2f}%"
-                if h.get("est_day_pct") is not None
-                else f"净值{h['price_date'][5:]}"
-            )
-        )
-        h_days = h.get("holding_days")
-        if h["unit_label"] == "份" and h_days is not None:
-            fee_txt = (
-                f"持有{h_days}天(待满7天 {h['locked_7d_shares']:.2f}份)"
-                if (h.get("locked_7d_shares") or 0) > 0.01
-                else f"持有{h_days}天(已满7天)"
-            )
-        elif h_days is not None:
-            fee_txt = f"持有{h_days}天"
-        else:
-            fee_txt = "-"
-        sub_tag_txt = f" [{h['sub_tags']}]" if (h.get("sub_tags") or "").strip() else ""
-        h_rows.append(
-            f"- {h['name']} ({h.get('code') or '手动'}) | {h.get('sector') or '-'}{sub_tag_txt} | "
-            f"占比 {weight:.1f}% | 市值 ¥{float(h.get('market_value') or 0):.2f} | 成本 {float(h.get('avg_cost') or 0):.4f} | "
-            f"现价 {float(h.get('current_price') or 0):.4f} ({nav_note}) | 盈亏 {float(h.get('unrealized_pnl') or 0):+.2f} ({float(h.get('unrealized_pnl_pct') or 0):+.2f}%) | {fee_txt}"
-        )
-    holding_lines = "\n".join(h_rows) or "- 暂无持仓"
-    watch_lines = ", ".join(
-        f"{w['name']} ({w.get('code') or '-'} / {w['sector']})"
-        for w in watchlist[:10]
-    ) or "暂无观察池条目"
-
-    xirr_str = (
-        f"{summary['xirr_pct']:+.2f}%"
-        if summary.get("xirr_pct") is not None
-        else f"持有期较短，暂不年化（已持有 {summary.get('holding_span_days', 0)} 天）"
-    )
-
-    user_q = topic.strip() or "请基于上述纯事实持仓数据与当前市场环境，评估我的资产结构、波动集中度与风险盲区，并给出客观的后续观察与配置思路。"
-    prompt = (
-        f"你是一位客观、严谨、不迎合用户的基金与黄金配置顾问（只投资纯基金/ETF/固收/黄金，不买个股）。\n"
-        f"请完全基于下面我的纯事实账户快照做深度逻辑推演：\n\n"
-        f"【账户事实快照（{date.today().isoformat()}）】\n"
-        f"- {total_label}：¥{summary.get('total_assets', 0):.2f} | 累计净投入：¥{summary.get('net_principal', 0):.2f} | 累计盈亏：¥{summary.get('total_profit', 0):+.2f} ({summary.get('total_return_pct', 0):+.2f}%)\n"
-        f"- 净值状态：{nav_status} | XIRR：{xirr_str} | 权益占比：{summary.get('equity_ratio', 0):.1f}%\n"
-        f"- 当前持仓：\n{holding_lines}\n"
-        f"- 自选观察池：{watch_lines}\n\n"
-        f"【本次想请你深度分析的问题】\n{user_q}\n\n"
-        f"【输出要求】\n"
-        f"1. 先用清晰、有逻辑的中文回答我的问题（包含宏观/估值/周期位置、大盘宽基与双创高波动宽基的真实风险区分、持仓重叠度与回撤情景）。\n"
-        f"2. 在回答最后，附带一段标准 ```json ... ``` 代码块，方便我一键导入 WealthPilot 系统（不需要的字段可省略或留空数组）：\n"
-        "```json\n"
-        "{\n"
-        '  "watchlist": [\n'
-        "    {\n"
-        '      "sector": "板块名称（如 电力公用 / 红利低波）",\n'
-        '      "name": "代表指数基金或ETF官方名称（不含括号代码）",\n'
-        '      "code": "6位基金或ETF代码",\n'
-        '      "market": "cn_fund",\n'
-        '      "cycle_type": "强周期|成长景气|稳健红利|避险防守",\n'
-        '      "plain_intro": "2~3句大白话产业链与赚钱逻辑",\n'
-        '      "key_indicators": "2~3个核心跟踪硬指标",\n'
-        '      "main_risks": "主要回撤风险与常见踩坑点",\n'
-        '      "suggested_max_pct": 10\n'
-        "    }\n"
-        "  ],\n"
-        '  "knowledge_cards": [\n'
-        "    {\n"
-        '      "level": "L2",\n'
-        '      "topic": "主题分类",\n'
-        '      "title": "1条可落地的实战技巧标题",\n'
-        '      "summary": "核心原理（2~4句）",\n'
-        '      "actionable_tip": "下次操作时的具体执行动作",\n'
-        '      "quiz_question": "1道自测思考题"\n'
-        "    }\n"
-        "  ],\n"
-        '  "learning_log": {\n'
-        '    "title": "本次深度研判核心结论",\n'
-        '    "content": "精炼总结（100~300字）",\n'
-        '    "tags": "外部AI,深度研判"\n'
-        "  }\n"
-        "}\n"
-        "```"
-    )
-    return {"prompt": prompt, "date": date.today().isoformat()}
+    return build_external_ai_prompt(mode=mode, topic=topic, budget=budget, holdings_override=holdings)
 
 
 @app.post("/api/ai/import-json", dependencies=[Depends(require_auth)])

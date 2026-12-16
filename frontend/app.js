@@ -1786,30 +1786,84 @@ window.copyPreviewPrompt = async () => {
   }
 };
 
-window.openExternalPromptModal = (presetTopic = "") => {
+window.openExternalPromptModal = (presetTopic = "", presetMode = "") => {
+  const defaultBudget = Number(state.dashboard?.settings?.monthly_budget || 2000);
+  const initMode = presetMode || (presetTopic ? "custom" : "monthly");
+  const modeMeta = {
+    monthly: {
+      desc: "每月 1 次（发薪/加仓前）：自动打包全盘持仓、二级属性标签、观察池近 1 年区间与本月预算，让外部联网 AI 做估值区间判断与分批投入建议。",
+      label: "补充关注点（选填）",
+      placeholder: "可留空，或写：本月想重点对比红利低波与半导体设备谁更适合加仓",
+    },
+    event: {
+      desc: "突发大波动（单周 >8% 或重磅宏观落地）：仅导出精简板块占比与满 7 天免赎回费状态，直奔“情绪吓唬 vs 逻辑破坏”与操作纪律。",
+      label: "发生了什么市场大事 / 波动？",
+      placeholder: "粘贴新闻标题或直接写：昨晚美国 CPI 超预期，黄金大跌 / 某板块单周回调超 8%",
+    },
+    quarterly: {
+      desc: "每季度 1 次（1/4/7/10 月季报后）：自动筛选带「主动混合」标签的持仓与观察池细分赛道，核查重仓漂移与行业硬指标拐点。",
+      label: "补充排雷重点（选填）",
+      placeholder: "可留空，或指定要重点查的某只主动混合基金 / 细分赛道",
+    },
+    custom: {
+      desc: "自由提问模式：附带完整纯事实持仓快照与观察池，并要求外部 AI 末尾附带标准 JSON 结论便于回写。",
+      label: "你想让外部 AI 重点分析什么？",
+      placeholder: "例如：帮我评估当前权益仓位与双创集中度，给出下一阶段观察思路",
+    },
+  };
+
   openModal(
-    "生成外部 AI 深度分析提示词",
+    "生成外部 AI 场景提示词包",
     `<form id="extPromptForm">
-      <div class="sec-text" style="margin-bottom:10px;">系统会自动附带你的<b>最新持仓、仓位占比与观察池</b>，并要求外部 AI（ChatGPT / Claude / DeepSeek / Gemini）在回答末尾输出标准 JSON 结论。</div>
+      <input type="hidden" name="mode" id="extPromptMode" value="${esc(initMode)}" />
+      <div class="seg-tabs" id="extModeTabs" style="margin-bottom:10px;">
+        <button type="button" class="seg-btn ${initMode === "monthly" ? "active" : ""}" data-mode="monthly">月度体检</button>
+        <button type="button" class="seg-btn ${initMode === "event" ? "active" : ""}" data-mode="event">突发解读</button>
+        <button type="button" class="seg-btn ${initMode === "quarterly" ? "active" : ""}" data-mode="quarterly">季度排雷</button>
+        <button type="button" class="seg-btn ${initMode === "custom" ? "active" : ""}" data-mode="custom">自由提问</button>
+      </div>
+      <div id="extModeDesc" class="sec-text" style="margin-bottom:10px;">${esc(modeMeta[initMode].desc)}</div>
+      <div class="form-group" id="extBudgetGroup" style="${initMode === "monthly" ? "" : "display:none;"}">
+        <label>本月计划新投入金额（¥）</label>
+        <input type="number" name="budget" step="100" min="0" value="${defaultBudget}" />
+      </div>
       <div class="form-group">
-        <label>你想让外部 AI 重点分析什么？（可留空自动做全盘体检）</label>
-        <textarea name="topic" rows="3" placeholder="例如：帮我深度研学高股息红利和半导体板块哪个更适合现在定投？或者帮我评估当前 34% 权益仓位是否要调整">${esc(presetTopic)}</textarea>
+        <label id="extTopicLabel">${esc(modeMeta[initMode].label)}</label>
+        <textarea name="topic" id="extTopicInput" rows="3" placeholder="${esc(modeMeta[initMode].placeholder)}">${esc(presetTopic)}</textarea>
       </div>
       <button type="submit" class="btn btn-full">生成并一键复制提示词</button>
     </form>`
   );
+
+  document.querySelectorAll("#extModeTabs .seg-btn").forEach((btn) => {
+    btn.onclick = () => {
+      const m = btn.dataset.mode;
+      document.getElementById("extPromptMode").value = m;
+      document.querySelectorAll("#extModeTabs .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === m));
+      document.getElementById("extModeDesc").textContent = modeMeta[m].desc;
+      document.getElementById("extTopicLabel").textContent = modeMeta[m].label;
+      document.getElementById("extTopicInput").placeholder = modeMeta[m].placeholder;
+      document.getElementById("extBudgetGroup").style.display = m === "monthly" ? "" : "none";
+    };
+  });
+
   document.getElementById("extPromptForm").onsubmit = async (e) => {
     e.preventDefault();
-    const topic = String(new FormData(e.target).get("topic") || "").trim();
+    const fd = new FormData(e.target);
+    const mode = String(fd.get("mode") || "monthly");
+    const topic = String(fd.get("topic") || "").trim();
+    const budgetVal = String(fd.get("budget") || "").trim();
+    const qs = new URLSearchParams({ mode, topic });
+    if (mode === "monthly" && budgetVal !== "") qs.set("budget", budgetVal);
     try {
-      const res = await api(`/api/ai/external-prompt?topic=${encodeURIComponent(topic)}`);
+      const res = await api(`/api/ai/external-prompt?${qs.toString()}`);
       try {
         await navigator.clipboard.writeText(res.prompt);
-        toast("已复制完整外部 AI 提示词（含最新持仓快照与 JSON 模板）");
+        toast(`已复制【${res.mode_label || "外部 AI"}】提示词包`);
       } catch {
         // Fallback to preview modal if clipboard blocked
       }
-      openPromptPreviewModal("外部 AI 深度提示词（已包含最新持仓）", res.prompt);
+      openPromptPreviewModal(`外部 AI 提示词 · ${res.mode_label || "纯事实快照"}`, res.prompt);
     } catch (err) {
       toast(err.message);
     }

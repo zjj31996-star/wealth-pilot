@@ -27,6 +27,7 @@ This repository contains **WealthPilot**, a personal wealth ledger and growth pl
 3. **Preserve Existing API Key / Model Settings**: Do not alter, reset, or hardcode user-configured model endpoints or API keys.
 4. **Verify Market Symbols**: Whenever adding or changing ETF/index codes in `backend/market.py`, explicitly list every new symbol and expected name so the maintainer can verify live upstream responses before deployment.
 5. **Lightweight Runtime**: Production runs on a constrained single-core VPS. Avoid heavy new Python/JS dependencies, background daemons, or memory-heavy caching.
+6. **No Fabricated Subjective Fields on Import**: When importing screenshots, bills, or reconciling ledger entries, NEVER auto-fill subjective fields (`emotion`, `thesis`, `lesson`, or fabricated review notes). Leave them blank unless explicitly dictated by the user.
 
 ## 4. Verification & Delivery Format
 Before finishing any code change:

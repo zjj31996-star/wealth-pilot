@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 from backend.ai_agent import test_ai_connection
 from backend.analytics import (
     compute_portfolio_summary,
+    build_external_ai_prompt,
     export_ai_analysis_bundle,
     record_today_snapshot,
     simulate_incremental_rebalance,
@@ -280,6 +281,11 @@ def main() -> None:
 
     # 10. sync / report / log / backup
     sub.add_parser("sync", help="刷新全部国内行情并更新快照与 AI 报告")
+    p_ep = sub.add_parser("export-prompt", help="按场景导出外部联网 AI 纯事实提示词包（月度/突发/季度/自由）")
+    p_ep.add_argument("--mode", choices=["monthly", "event", "quarterly", "custom"], default="monthly")
+    p_ep.add_argument("--budget", type=float, default=None, help="月度体检计划新增预算金额")
+    p_ep.add_argument("--topic", default="", help="突发事件描述或补充提问")
+    p_ep.add_argument("--out", default="", help="可选：输出到指定 Markdown 文件路径")
     p_reb = sub.add_parser("rebalance", help="测算新资金增量再平衡方案")
     p_reb.add_argument("--new-cash", type=float, required=True)
 
@@ -571,6 +577,14 @@ def main() -> None:
             res = save_allocation_targets(_load_json_arg(args.json))
             _after_write()
             _out(res)
+
+    elif args.domain == "export-prompt":
+        bundle = build_external_ai_prompt(mode=args.mode, topic=args.topic, budget=args.budget)
+        if args.out:
+            Path(args.out).write_text(bundle["prompt"], encoding="utf-8")
+            _out({"ok": True, "mode": bundle["mode"], "mode_label": bundle["mode_label"], "out": args.out})
+        else:
+            print(bundle["prompt"])
 
     elif args.domain == "sync":
         s = sync_all_prices()

@@ -650,3 +650,196 @@ def export_ai_analysis_bundle() -> Dict[str, Any]:
         "recommended_prompt": prompt_text,
         "generated_at": bundle["generated_at"],
     }
+
+_EXTERNAL_JSON_BLOCK = """```json
+{
+  "watchlist": [
+    {
+      "sector": "板块名称（如 电力公用 / 红利低波）",
+      "name": "代表指数基金或ETF官方名称（不含括号代码）",
+      "code": "6位基金或ETF代码",
+      "market": "cn_fund",
+      "cycle_type": "强周期|成长景气|稳健红利|避险防守",
+      "plain_intro": "2~3句大白话产业链与赚钱逻辑",
+      "key_indicators": "2~3个核心跟踪硬指标",
+      "main_risks": "主要回撤风险与常见踩坑点",
+      "suggested_max_pct": 10
+    }
+  ],
+  "knowledge_cards": [
+    {
+      "level": "L2",
+      "topic": "主题分类",
+      "title": "1条可落地的实战技巧标题",
+      "summary": "核心原理（2~4句）",
+      "actionable_tip": "下次操作时的具体执行动作",
+      "quiz_question": "1道自测思考题"
+    }
+  ],
+  "learning_log": {
+    "title": "本次深度研判核心结论",
+    "content": "精炼总结（100~300字）",
+    "tags": "外部AI,深度研判"
+  }
+}
+```"""
+
+
+def build_external_ai_prompt(
+    mode: str = "",
+    topic: str = "",
+    budget: Optional[float] = None,
+    holdings_override: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Build pure-fact external AI prompt bundles for monthly / event / quarterly / custom modes."""
+    raw_mode = (mode or "").strip().lower()
+    if raw_mode not in ("monthly", "event", "quarterly", "custom"):
+        raw_mode = "custom" if (topic or "").strip() else "monthly"
+
+    summary = compute_portfolio_summary()
+    holdings = holdings_override if holdings_override is not None else [h for h in list_holdings() if h["shares"] > 0]
+    watchlist = list_watchlist()
+    settings = get_all_settings_public()
+
+    today_str = _today_cn_str()
+    total_assets = max(0.0, float(summary.get("total_assets") or 0.0))
+    total_label = "总资产" if summary.get("track_cash") else "当前在投总市值"
+    confirmed_cnt = sum(1 for h in holdings if h.get("price_is_today"))
+    est_cnt = sum(1 for h in holdings if h.get("est_day_pct") is not None)
+    nav_status = f"官方已确认 {confirmed_cnt}/{len(holdings)}" + (f"（含盘中估值 {est_cnt} 只）" if est_cnt > 0 else "")
+    xirr_str = (
+        f"{summary['xirr_pct']:+.2f}%"
+        if summary.get("xirr_pct") is not None
+        else f"持有期较短，暂不年化（已持有 {summary.get('holding_span_days', 0)} 天）"
+    )
+    plan_budget = float(budget) if budget is not None and budget >= 0 else float(settings.get("monthly_budget") or 2000.0)
+
+    def _fee_status(h: Dict[str, Any]) -> str:
+        h_days = h.get("holding_days")
+        if h.get("unit_label") == "份" and h_days is not None:
+            return (
+                f"持有{h_days}天(待满7天 {float(h.get('locked_7d_shares') or 0):.2f}份)"
+                if float(h.get("locked_7d_shares") or 0) > 0.01
+                else f"持有{h_days}天(已满7天免赎回费)"
+            )
+        if h_days is not None:
+            return f"持有{h_days}天"
+        return "-"
+
+    def _full_holding_line(h: Dict[str, Any]) -> str:
+        weight = (float(h["market_value"]) / total_assets * 100.0) if total_assets > 0 else 0.0
+        p_date = str(h.get("price_date") or "")[5:]
+        nav_note = (
+            f"官方{p_date}"
+            if h.get("price_is_today")
+            else (
+                f"昨收{p_date}·盘中估{h['est_day_pct']:+.2f}%"
+                if h.get("est_day_pct") is not None
+                else f"净值{p_date}"
+            )
+        )
+        sub_tag_txt = f" [{h['sub_tags']}]" if (h.get("sub_tags") or "").strip() else ""
+        return (
+            f"- {h['name']} ({h.get('code') or '手动'}) | {h.get('sector') or '-'}{sub_tag_txt} | "
+            f"占比 {weight:.1f}% | 市值 ¥{float(h.get('market_value') or 0):.2f} | 成本 {float(h.get('avg_cost') or 0):.4f} | "
+            f"现价 {float(h.get('current_price') or 0):.4f} ({nav_note}) | 盈亏 {float(h.get('unrealized_pnl') or 0):+.2f} "
+            f"({float(h.get('unrealized_pnl_pct') or 0):+.2f}%) | {_fee_status(h)}"
+        )
+
+    holding_lines = "\n".join(_full_holding_line(h) for h in holdings) or "- 暂无持仓"
+    watch_lines = "\n".join(
+        f"- {w['name']} ({w.get('code') or '-'}) | 板块：{w['sector']} | 近1年涨跌：{w.get('perf_1y_pct') if w.get('perf_1y_pct') is not None else '-'}% | 近1年最大回撤：{w.get('max_dd_1y_pct') if w.get('max_dd_1y_pct') is not None else '-'}%"
+        for w in watchlist[:12]
+    ) or "- 暂无观察池条目"
+
+    extra_note = (topic or "").strip()
+
+    if raw_mode == "monthly":
+        mode_label = "月度体检"
+        extra_block = f"\n补充关注点：{extra_note}" if extra_note else ""
+        prompt = (
+            f"下面是我的最新纯净持仓快照与观察池数据，本月我计划新投入 ¥{plan_budget:.0f}。"
+            f"请你联网检索最新一期中美核心宏观方向（美债利率/美联储动向、美元兑人民币、国内政策温度）以及我持仓/观察指数的大致 PE/PB 历史区间，用大白话完成 3 件事：\n"
+            f"1. 穿透我的“一级分类 + 二级属性标签”，指出当前真实的集中度风险或风格重叠；\n"
+            f"2. 判断各持仓与观察池标的目前大概处于低估、中性还是高估区间（只需方向与区间，不必死抠小数点）；\n"
+            f"3. 结合以上判断，给我的 ¥{plan_budget:.0f} 给出稳健的分批投入建议，原则是不盲目追高、优先补结构短板。严禁堆砌专业缩写，若有涉及请直接翻译成对我持仓的利好或利空。{extra_block}\n\n"
+            f"【账户事实快照（{today_str}）】\n"
+            f"- {total_label}：¥{summary.get('total_assets', 0):.2f} | 累计净投入：¥{summary.get('net_principal', 0):.2f} | 累计盈亏：¥{summary.get('total_profit', 0):+.2f} ({summary.get('total_return_pct', 0):+.2f}%)\n"
+            f"- 净值状态：{nav_status} | XIRR：{xirr_str} | 权益占比：{summary.get('equity_ratio', 0):.1f}%\n"
+            f"- 本月计划新增预算：¥{plan_budget:.0f}\n"
+            f"- 当前持仓明细：\n{holding_lines}\n"
+            f"- 自选观察池（含近1年区间）：\n{watch_lines}\n\n"
+            f"【可选回写】如你给出新的观察池板块、技巧卡或复盘摘要，可在末尾附带标准 JSON 代码块方便我一键导入 WealthPilot：\n"
+            f"{_EXTERNAL_JSON_BLOCK}"
+        )
+    elif raw_mode == "event":
+        mode_label = "突发事件情绪稳定器"
+        event_desc = extra_note or "[请粘贴新闻标题或描述，例如：昨晚美国CPI公布/黄金大跌/某板块单周波动超8%]"
+        sector_weights: Dict[str, float] = {}
+        for h in holdings:
+            sec = str(h.get("sector") or "未分类")
+            sector_weights[sec] = sector_weights.get(sec, 0.0) + float(h.get("market_value") or 0.0)
+        sector_summary = " | ".join(
+            f"{sec} {(val / total_assets * 100.0):.1f}%"
+            for sec, val in sorted(sector_weights.items(), key=lambda x: x[1], reverse=True)
+            if total_assets > 0
+        ) or "暂无持仓"
+        compact_lines = "\n".join(
+            f"- {h['name']} ({h.get('code') or '手动'}) | {h.get('sector') or '-'}"
+            + (f" [{h['sub_tags']}]" if (h.get("sub_tags") or "").strip() else "")
+            + f" | 占比 {(float(h['market_value']) / total_assets * 100.0) if total_assets > 0 else 0.0:.1f}% | {_fee_status(h)}"
+            for h in holdings
+        ) or "- 暂无持仓"
+        prompt = (
+            f"刚发生了一件市场大事/大幅波动：{event_desc}。\n"
+            f"下面是我的当前精简仓位结构，请你联网核实该事件与市场预期的真实偏差，直接用大白话回答：\n"
+            f"1. 这件事对我手里的【黄金】和【A股成长/军工/电子】等各板块分别是短期情绪吓唬，还是中长期底层逻辑破坏？\n"
+            f"2. 结合我的仓位权重和 C 类基金满 7 天免赎回费约束，我现在应该“完全躺平不动”，还是需要触发纪律调整？请直接给明确倾向，不要给模棱两可的废话。\n\n"
+            f"【精简仓位快照（{today_str}）】\n"
+            f"- {total_label}：¥{summary.get('total_assets', 0):.2f} | 权益占比：{summary.get('equity_ratio', 0):.1f}%\n"
+            f"- 板块占比分布：{sector_summary}\n"
+            f"- 持仓与满 7 天赎回状态：\n{compact_lines}"
+        )
+    elif raw_mode == "quarterly":
+        mode_label = "季度排雷"
+        active_funds = [
+            h for h in holdings
+            if "主动混合" in (h.get("sub_tags") or "") or "主动" in (h.get("sub_tags") or "") or "混合" in (h.get("name") or "")
+        ]
+        active_lines = "\n".join(_full_holding_line(h) for h in active_funds) if active_funds else "- 当前未筛选到标注为【主动混合】的持仓（可重点核查下方观察池与整体持仓）"
+        extra_block = f"\n补充排雷重点：{extra_note}" if extra_note else ""
+        prompt = (
+            f"现在进入季度排雷窗口。请你联网查询我持仓中标注为【主动混合】的基金最新一期季报：\n"
+            f"1. 核对它的最新前十大重仓股与基金经理是否发生变动，有没有悄悄漂移赛道，以及和我持有的双创宽基重叠度是否升高；\n"
+            f"2. 核查我观察池里这几个细分板块本季度的核心硬指标（云大厂 CapEx、出货量或产能出清进度）有没有出现拐点信号。{extra_block}\n\n"
+            f"【季度排雷数据包（{today_str}）】\n"
+            f"- 需核查的主动混合持仓：\n{active_lines}\n"
+            f"- 全部在投持仓对照（便于检查与双创宽基重叠度）：\n{holding_lines}\n"
+            f"- 自选观察池细分板块：\n{watch_lines}\n\n"
+            f"【可选回写】如需要更新观察池判断或记录本季排雷结论，可在末尾附带标准 JSON 代码块：\n"
+            f"{_EXTERNAL_JSON_BLOCK}"
+        )
+    else:
+        mode_label = "自由提问"
+        user_q = extra_note or "请基于上述纯事实持仓数据与当前市场环境，评估我的资产结构、波动集中度与风险盲区，并给出客观的后续观察与配置思路。"
+        prompt = (
+            f"你是一位客观、严谨、不迎合用户的基金与黄金配置顾问（只投资纯基金/ETF/固收/黄金，不买个股）。\n"
+            f"请完全基于下面我的纯事实账户快照做深度逻辑推演：\n\n"
+            f"【账户事实快照（{today_str}）】\n"
+            f"- {total_label}：¥{summary.get('total_assets', 0):.2f} | 累计净投入：¥{summary.get('net_principal', 0):.2f} | 累计盈亏：¥{summary.get('total_profit', 0):+.2f} ({summary.get('total_return_pct', 0):+.2f}%)\n"
+            f"- 净值状态：{nav_status} | XIRR：{xirr_str} | 权益占比：{summary.get('equity_ratio', 0):.1f}%\n"
+            f"- 当前持仓：\n{holding_lines}\n"
+            f"- 自选观察池：\n{watch_lines}\n\n"
+            f"【本次想请你深度分析的问题】\n{user_q}\n\n"
+            f"【输出要求】\n"
+            f"1. 先用清晰、有逻辑的中文回答我的问题（包含宏观/估值/周期位置、大盘宽基与双创高波动宽基的真实风险区分、持仓重叠度与回撤情景）。\n"
+            f"2. 在回答最后，附带一段标准 ```json ... ``` 代码块，方便我一键导入 WealthPilot 系统（不需要的字段可省略或留空数组）：\n"
+            f"{_EXTERNAL_JSON_BLOCK}"
+        )
+
+    return {
+        "mode": raw_mode,
+        "mode_label": mode_label,
+        "prompt": prompt,
+        "date": today_str,
+    }
