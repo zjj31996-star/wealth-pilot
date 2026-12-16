@@ -213,7 +213,10 @@ html, body {
 }
 
 .icon-btn:active { transform: scale(0.94); }
+.icon-btn:disabled { opacity: 0.65; cursor: wait; }
 .icon-btn svg { width: 17px; height: 17px; }
+.icon-btn.is-loading svg { animation: iconSpin 0.8s linear infinite; }
+@keyframes iconSpin { to { transform: rotate(360deg); } }
 
 .main-content {
   padding: 6px 14px 16px;

@@ -2789,13 +2789,29 @@ window.openMarketDetail = (tab = "indices") => {
 
 document.getElementById("btnSyncMarket").onclick = async () => {
   const btn = document.getElementById("btnSyncMarket");
+  if (btn.disabled) return;
   btn.disabled = true;
+  btn.classList.add("is-loading");
+  toast("正在同步最新行情…");
   try {
     const res = await api("/api/market/sync", { method: "POST" });
+    if (res.indices) state.indices = res.indices;
+    const [dash, holdings, watchlist] = await Promise.all([
+      api("/api/dashboard"),
+      api("/api/holdings"),
+      api("/api/watchlist"),
+    ]);
+    state.dashboard = dash;
+    state.holdings = holdings;
+    state.watchlist = watchlist;
+    document.getElementById("topbarSub").textContent = `小豆私有库 · ${dash.summary.as_of.slice(5)}`;
+    renderActiveTab();
     toast(`行情已更新：持仓 ${res.sync.updated_count} 只，观察池 ${res.sync.watchlist_updated} 只`);
-    await refreshAll();
   } catch (err) { toast(err.message); }
-  finally { btn.disabled = false; }
+  finally {
+    btn.classList.remove("is-loading");
+    btn.disabled = false;
+  }
 };
 
 if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
