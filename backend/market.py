@@ -538,19 +538,81 @@ _US_INDEX_SPECS = [
     ("v_us.NDX", "NDX", "纳斯达克100"),
     ("v_us.DJI", "DJI", "道琼斯"),
 ]
-_SECTOR_ETF_SPECS = [
-    ("v_sh512480", "512480", "半导体", "半导体ETF"),
-    ("v_sz159819", "159819", "人工智能", "人工智能ETF"),
-    ("v_sh515880", "515880", "通信/5G", "通信ETF"),
-    ("v_sz159732", "159732", "消费电子/PCB", "消费电子ETF"),
-    ("v_sh515220", "515220", "煤炭能源", "煤炭ETF"),
-    ("v_sh512400", "512400", "有色金属", "有色金属ETF"),
-    ("v_sh518880", "518880", "黄金避险", "黄金ETF"),
-    ("v_sh515790", "515790", "光伏新能源", "光伏ETF"),
-    ("v_sh512010", "512010", "医药健康", "医药ETF"),
-    ("v_sh512690", "512690", "白酒消费", "酒ETF"),
-    ("v_sh512660", "512660", "国防军工", "军工ETF"),
-    ("v_sh512800", "512800", "银行金融", "银行ETF"),
+_SECTOR_ETF_SPECS: List[Dict[str, Any]] = [
+    {
+        "gtimg": "sh512480", "symbol": "512480", "name": "半导体", "etf_name": "半导体ETF",
+        "sub_sectors": [
+            ("sh512480", "512480", "半导体全指", "半导体ETF"),
+            ("sh588200", "588200", "科创芯片", "科创芯片ETF"),
+            ("sz159558", "159558", "半导体设备", "半导体设备ETF"),
+        ],
+    },
+    {
+        "gtimg": "sz159819", "symbol": "159819", "name": "AI 与算力", "etf_name": "人工智能ETF",
+        "sub_sectors": [
+            ("sh515880", "515880", "通信/光模块", "通信ETF"),
+            ("sz159819", "159819", "AI 综合", "人工智能ETF"),
+            ("sh515230", "515230", "软件/AI应用", "软件ETF"),
+            ("sh562500", "562500", "机器人", "机器人ETF"),
+        ],
+    },
+    {
+        "gtimg": "sz159732", "symbol": "159732", "name": "消费电子/PCB", "etf_name": "消费电子ETF",
+        "sub_sectors": [],
+    },
+    {
+        "gtimg": "sh515790", "symbol": "515790", "name": "新能源", "etf_name": "光伏ETF",
+        "sub_sectors": [
+            ("sh515790", "515790", "光伏", "光伏ETF"),
+            ("sz159755", "159755", "电池/储能", "电池ETF"),
+        ],
+    },
+    {
+        "gtimg": "sh512660", "symbol": "512660", "name": "国防军工", "etf_name": "军工ETF",
+        "sub_sectors": [],
+    },
+    {
+        "gtimg": "sh512010", "symbol": "512010", "name": "医药健康", "etf_name": "医药ETF",
+        "sub_sectors": [
+            ("sh512010", "512010", "全指医药", "医药ETF"),
+            ("sz159992", "159992", "A股创新药", "创新药ETF"),
+            ("sh513120", "513120", "港股创新药", "港股创新药ETF"),
+            ("sz159883", "159883", "医疗器械", "医疗器械ETF"),
+        ],
+    },
+    {
+        "gtimg": "sh512000", "symbol": "512000", "name": "大金融", "etf_name": "券商ETF",
+        "sub_sectors": [
+            ("sh512000", "512000", "券商", "券商ETF"),
+            ("sh512800", "512800", "银行", "银行ETF"),
+        ],
+    },
+    {
+        "gtimg": "sh515220", "symbol": "515220", "name": "煤炭能源", "etf_name": "煤炭ETF",
+        "sub_sectors": [],
+    },
+    {
+        "gtimg": "sh512400", "symbol": "512400", "name": "有色金属", "etf_name": "有色金属ETF",
+        "sub_sectors": [],
+    },
+    {
+        "gtimg": "sh512690", "symbol": "512690", "name": "大消费", "etf_name": "酒ETF",
+        "sub_sectors": [
+            ("sh512690", "512690", "白酒", "酒ETF"),
+            ("sz159928", "159928", "主要消费", "消费ETF"),
+        ],
+    },
+    {
+        "gtimg": "sh518880", "symbol": "518880", "name": "黄金避险", "etf_name": "黄金ETF",
+        "sub_sectors": [],
+    },
+    {
+        "gtimg": "sh512890", "symbol": "512890", "name": "红利与跨境", "etf_name": "红利低波ETF",
+        "sub_sectors": [
+            ("sh512890", "512890", "红利低波", "红利低波ETF"),
+            ("sh513130", "513130", "恒生科技", "恒生科技ETF"),
+        ],
+    },
 ]
 
 
@@ -686,10 +748,18 @@ def fetch_market_indices(force: bool = False) -> Dict[str, Any]:
     boards_down: List[Dict[str, Any]] = []
     source = "腾讯财经"
 
+    sector_gtimg_codes: List[str] = []
+    seen_codes = set()
+    for spec in _SECTOR_ETF_SPECS:
+        for code in [spec["gtimg"]] + [sub[0] for sub in spec.get("sub_sectors", [])]:
+            if code not in seen_codes:
+                seen_codes.add(code)
+                sector_gtimg_codes.append(code)
+
     all_gtimg = (
         "sh000001,sz399001,sz399006,sh000300,sh000688,sh000698,sh000905,sh000852,sh000922,bj899050,"
         "us.INX,us.IXIC,us.NDX,us.DJI,"
-        "sh512480,sz159819,sh515880,sz159732,sh515220,sh512400,sh518880,sh515790,sh512010,sh512690,sh512660,sh512800"
+        + ",".join(sector_gtimg_codes)
     )
 
     with httpx.Client(follow_redirects=True) as client:
@@ -725,9 +795,37 @@ def fetch_market_indices(force: bool = False) -> Dict[str, Any]:
                 for key, sym, label in _US_INDEX_SPECS:
                     if key in parsed:
                         us_list.append({"symbol": sym, "name": label, **parsed[key]})
-                for key, sym, sector_name, etf_name in _SECTOR_ETF_SPECS:
-                    if key in parsed:
-                        sectors.append({"symbol": sym, "name": sector_name, "etf_name": etf_name, **parsed[key]})
+                for spec in _SECTOR_ETF_SPECS:
+                    key = f"v_{spec['gtimg']}"
+                    if key not in parsed:
+                        continue
+                    sub_items: List[Dict[str, Any]] = []
+                    for sub_gtimg, sub_sym, sub_name, sub_etf in spec.get("sub_sectors", []):
+                        sub_key = f"v_{sub_gtimg}"
+                        if sub_key in parsed:
+                            sub_items.append({
+                                "symbol": sub_sym,
+                                "name": sub_name,
+                                "etf_name": sub_etf,
+                                **parsed[sub_key],
+                            })
+                    sub_items.sort(key=lambda x: x["change_pct"], reverse=True)
+                    item = {
+                        "symbol": spec["symbol"],
+                        "name": spec["name"],
+                        "etf_name": spec["etf_name"],
+                        **parsed[key],
+                        "sub_sectors": sub_items,
+                    }
+                    if sub_items:
+                        top_sub = sub_items[0]
+                        if top_sub["symbol"] != spec["symbol"] and top_sub["change_pct"] > item["change_pct"] + 0.3:
+                            item["lead_sub"] = {
+                                "name": top_sub["name"],
+                                "symbol": top_sub["symbol"],
+                                "change_pct": top_sub["change_pct"],
+                            }
+                    sectors.append(item)
         except Exception:
             pass
 
@@ -905,8 +1003,20 @@ _INDEX_PROXY_RULES = [
     ("科创50", "sh000688", "科创50", 0.95),
     ("创业板", "sz399006", "创业板指", 0.95),
     ("军工", "sh512660", "军工ETF", 0.95),
+    ("半导体设备", "sz159558", "半导体设备ETF", 0.95),
+    ("科创芯片", "sh588200", "科创芯片ETF", 0.95),
     ("半导体", "sh512480", "半导体ETF", 0.95),
     ("芯片", "sh512480", "半导体ETF", 0.95),
+    ("机器人", "sh562500", "机器人ETF", 0.95),
+    ("软件", "sh515230", "软件ETF", 0.95),
+    ("电池", "sz159755", "电池ETF", 0.95),
+    ("港股创新药", "sh513120", "港股创新药ETF", 0.95),
+    ("创新药", "sz159992", "创新药ETF", 0.95),
+    ("医疗器械", "sz159883", "医疗器械ETF", 0.95),
+    ("券商", "sh512000", "券商ETF", 0.95),
+    ("证券", "sh512000", "券商ETF", 0.95),
+    ("红利低波", "sh512890", "红利低波ETF", 0.95),
+    ("恒生科技", "sh513130", "恒生科技ETF", 0.95),
     ("沪深300", "sh000300", "沪深300", 0.95),
     ("中证500", "sh000905", "中证500", 0.95),
     ("中证1000", "sh000852", "中证1000", 0.95),

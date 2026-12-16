@@ -2610,6 +2610,12 @@ window.refreshIndices = async (reopenTab) => {
   } catch (err) { toast(err.message); }
 };
 
+window.toggleSectorExpand = (symbol) => {
+  if (!state.expandedSectors) state.expandedSectors = {};
+  state.expandedSectors[symbol] = !state.expandedSectors[symbol];
+  openMarketDetail("sectors");
+};
+
 window.studySectorFromMarket = (sectorName, code) => {
   closeModal();
   state.academySub = "chat";
@@ -2687,19 +2693,56 @@ window.openMarketDetail = (tab = "indices") => {
     </div>
   `;
 
+  const expandedMap = state.expandedSectors || {};
   const sectorRows = (d.sectors || [])
     .map((sec) => {
       const cls = colorClass(sec.change_pct);
       const sign = sec.change_pct > 0 ? "+" : "";
-      return `<div class="sector-rank-row">
-        <div>
-          <div style="font-weight:700; font-size:13px;">${esc(sec.name)} <span class="muted" style="font-weight:500;">(${esc(sec.etf_name)} ${esc(sec.symbol)})</span></div>
-          <div class="muted" style="font-size:11px;">更新 ${esc(sec.updated_at || "")}</div>
+      const subs = sec.sub_sectors || [];
+      const hasSubs = subs.length > 0;
+      const isExpanded = hasSubs && !!expandedMap[sec.symbol];
+      const lead = sec.lead_sub;
+      const leadBadge = !isExpanded && lead
+        ? `<span class="sector-lead-pill num ${colorClass(lead.change_pct)}">领涨: ${esc(lead.name)} ${lead.change_pct > 0 ? "+" : ""}${lead.change_pct.toFixed(2)}%</span>`
+        : "";
+      const subHtml = isExpanded
+        ? `<div class="sector-sub-list">${subs
+            .map((sub) => {
+              const sCls = colorClass(sub.change_pct);
+              const sSign = sub.change_pct > 0 ? "+" : "";
+              return `<div class="sector-sub-row">
+                <div>
+                  <div style="font-weight:600; font-size:12.5px;">${esc(sub.name)} <span class="muted" style="font-weight:400;">(${esc(sub.etf_name)} ${esc(sub.symbol)})</span></div>
+                </div>
+                <div style="display:flex; align-items:center; gap:8px;">
+                  <span class="num ${sCls}" style="font-weight:700; font-size:12.5px;">${sSign}${sub.change_pct.toFixed(2)}%</span>
+                  <button type="button" class="btn btn-xs btn-soft" onclick="studySectorFromMarket('${esc(sub.name)}','${esc(sub.symbol)}')">研学</button>
+                </div>
+              </div>`;
+            })
+            .join("")}</div>`
+        : "";
+
+      return `<div class="sector-group">
+        <div class="sector-rank-row ${hasSubs ? "expandable" : ""}" ${hasSubs ? `onclick="toggleSectorExpand('${esc(sec.symbol)}')"` : ""}>
+          <div style="min-width:0;">
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-weight:700; font-size:13px;">
+              ${hasSubs ? `<span class="sector-chevron">${isExpanded ? "▾" : "▸"}</span>` : ""}
+              <span>${esc(sec.name)}</span>
+              <span class="muted" style="font-weight:500;">(${esc(sec.etf_name)} ${esc(sec.symbol)})</span>
+              ${hasSubs ? `<span class="sector-count-pill">${subs.length}细分</span>` : ""}
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:2px;">
+              <span class="muted" style="font-size:11px;">更新 ${esc(sec.updated_at || "")}</span>
+              ${leadBadge}
+            </div>
+          </div>
+          <div style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+            <span class="num ${cls}" style="font-weight:700; font-size:13.5px;">${sign}${sec.change_pct.toFixed(2)}%</span>
+            <button type="button" class="btn btn-xs btn-soft" onclick="event.stopPropagation(); studySectorFromMarket('${esc(sec.name)}','${esc(sec.symbol)}')">研学</button>
+          </div>
         </div>
-        <div style="display:flex; align-items:center; gap:8px;">
-          <span class="num ${cls}" style="font-weight:700; font-size:13.5px;">${sign}${sec.change_pct.toFixed(2)}%</span>
-          <button type="button" class="btn btn-xs btn-soft" onclick="studySectorFromMarket('${esc(sec.name)}','${esc(sec.symbol)}')">研学</button>
-        </div>
+        ${subHtml}
       </div>`;
     })
     .join("");
@@ -2715,7 +2758,7 @@ window.openMarketDetail = (tab = "indices") => {
 
   const sectorsBody = `
     <div style="margin-bottom:14px;">
-      <div class="indices-label"><span>12 大基金行业赛道实时涨跌（按涨幅排序）</span><span>${esc(d.fetched_at || "")}</span></div>
+      <div class="indices-label"><span>12 大基金行业赛道实时涨跌（按涨幅排序 · 点击展开细分）</span><span>${esc(d.fetched_at || "")}</span></div>
       <div class="sector-rank-list">${sectorRows || '<div class="muted">暂无赛道行情</div>'}</div>
     </div>
     ${d.boards_up?.length || d.boards_down?.length ? `

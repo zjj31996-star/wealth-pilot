@@ -1004,6 +1004,11 @@ input:focus, select:focus, textarea:focus {
   gap: 7px;
 }
 
+.sector-group {
+  display: flex;
+  flex-direction: column;
+}
+
 .sector-rank-row {
   display: flex;
   align-items: center;
@@ -1012,6 +1017,59 @@ input:focus, select:focus, textarea:focus {
   padding: 9px 11px;
   border-radius: 11px;
   background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+
+.sector-rank-row.expandable {
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.sector-rank-row.expandable:hover {
+  border-color: var(--primary, #3b82f6);
+}
+
+.sector-chevron {
+  display: inline-block;
+  width: 12px;
+  color: var(--text-sec);
+  font-size: 11px;
+}
+
+.sector-count-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.1);
+  color: var(--primary, #3b82f6);
+}
+
+.sector-lead-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.sector-sub-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 5px 0 2px 14px;
+  padding-left: 10px;
+  border-left: 2px solid var(--border);
+}
+
+.sector-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--surface, #ffffff);
   border: 1px solid var(--border);
 }
 
