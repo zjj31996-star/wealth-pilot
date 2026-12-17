@@ -1001,6 +1001,11 @@ input:focus, select:focus, textarea:focus {
   border-color: var(--gold-border);
 }
 
+.index-tile.commodity-tile {
+  background: linear-gradient(135deg, rgba(249, 115, 22, 0.08) 0%, var(--surface-subtle) 75%);
+  border-color: rgba(249, 115, 22, 0.22);
+}
+
 .sector-rank-list {
   display: flex;
   flex-direction: column;

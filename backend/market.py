@@ -665,6 +665,11 @@ _METAL_SPECS = [
     ("gds_PT9995", "118.PT9995", "Pt99.95", "铂金", 1.0, 2),
 ]
 
+_COMMODITY_SINA_SPECS = [
+    ("hf_OIL", "BRENT", "布伦特原油", "美元/桶", 2),
+    ("hf_CAD", "LME_CU", "伦铜", "美元/吨", 0),
+]
+
 
 def _fetch_domestic_metals(client: httpx.Client) -> List[Dict[str, Any]]:
     """Fetch domestic RMB/gram quotes for Shanghai Gold, Silver, and Platinum in order."""
@@ -733,6 +738,68 @@ def _fetch_domestic_metals(client: httpx.Client) -> List[Dict[str, Any]]:
     return out
 
 
+def _fetch_commodities(client: httpx.Client, parsed_gtimg: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Fetch 3-tile commodity & inflation strip: Brent Crude, LME Copper, and Soybean Meal ETF (159985)."""
+    by_var: Dict[str, Dict[str, Any]] = {}
+    try:
+        resp = client.get(
+            "https://hq.sinajs.cn/list=" + ",".join(s[0] for s in _COMMODITY_SINA_SPECS),
+            headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"},
+            timeout=6.0,
+        )
+        if resp.status_code == 200:
+            for line in resp.text.strip().splitlines():
+                m_var = re.match(r'var\s+hq_str_(\w+)\s*="([^"]*)"', line.strip())
+                if not m_var:
+                    continue
+                vname, raw = m_var.group(1), m_var.group(2)
+                if not raw:
+                    continue
+                parts = raw.split(",")
+                cur = float(parts[0] or 0) if len(parts) > 0 else 0.0
+                prev = float(parts[7] or 0) if len(parts) > 7 and parts[7] else cur
+                if cur > 0:
+                    dt_txt = ""
+                    if len(parts) >= 13 and parts[12] and parts[6]:
+                        dt_txt = f"{parts[12].strip()[5:]} {parts[6].strip()[:5]}"
+                    by_var[vname] = {"cur": cur, "prev": prev if prev > 0 else cur, "updated_at": dt_txt}
+    except Exception:
+        pass
+
+    out: List[Dict[str, Any]] = []
+    for sina_key, sym, label, unit, dec in _COMMODITY_SINA_SPECS:
+        item = by_var.get(sina_key)
+        if not item:
+            continue
+        cur_p = round(item["cur"], dec)
+        prev_p = round(item["prev"], dec)
+        chg = round(cur_p - prev_p, dec)
+        pct = round(((cur_p - prev_p) / prev_p * 100.0), 2) if prev_p > 0 else 0.0
+        out.append({
+            "symbol": sym,
+            "name": label,
+            "unit": unit,
+            "price": cur_p,
+            "prev_price": prev_p,
+            "change": chg,
+            "change_pct": pct,
+            "updated_at": item["updated_at"] or _now_cn().strftime("%m-%d %H:%M"),
+        })
+
+    meal = parsed_gtimg.get("v_sz159985")
+    if meal:
+        out.append({
+            "symbol": "159985",
+            "name": "豆粕ETF",
+            "unit": "元",
+            "price": meal["price"],
+            "change": meal["change"],
+            "change_pct": meal["change_pct"],
+            "updated_at": meal["updated_at"] or _now_cn().strftime("%m-%d %H:%M"),
+        })
+    return out
+
+
 def fetch_market_indices(force: bool = False) -> Dict[str, Any]:
     """Fetch A-share indices, US indices, and sector movements with a 60s cache."""
     now_ts = time.time()
@@ -743,7 +810,9 @@ def fetch_market_indices(force: bool = False) -> Dict[str, Any]:
     cn_list: List[Dict[str, Any]] = []
     us_list: List[Dict[str, Any]] = []
     gold_list: List[Dict[str, Any]] = []
+    commodities: List[Dict[str, Any]] = []
     sectors: List[Dict[str, Any]] = []
+    parsed_gtimg: Dict[str, Dict[str, Any]] = {}
     boards_up: List[Dict[str, Any]] = []
     boards_down: List[Dict[str, Any]] = []
     source = "腾讯财经"
@@ -758,7 +827,7 @@ def fetch_market_indices(force: bool = False) -> Dict[str, Any]:
 
     all_gtimg = (
         "sh000001,sz399001,sz399006,sh000300,sh000688,sh000698,sh000905,sh000852,sh000922,bj899050,"
-        "us.INX,us.IXIC,us.NDX,us.DJI,"
+        "us.INX,us.IXIC,us.NDX,us.DJI,sz159985,"
         + ",".join(sector_gtimg_codes)
     )
 
@@ -769,7 +838,7 @@ def fetch_market_indices(force: bool = False) -> Dict[str, Any]:
             resp = client.get(url, headers=HEADERS, timeout=8.0)
             if resp.status_code == 200:
                 text = resp.content.decode("gbk", errors="ignore")
-                parsed: Dict[str, Dict[str, Any]] = {}
+                parsed: Dict[str, Dict[str, Any]] = parsed_gtimg
                 for line in text.strip().splitlines():
                     key = line.split("=", 1)[0].strip()
                     m = re.search(r'="([^"]+)"', line)
@@ -875,6 +944,9 @@ def fetch_market_indices(force: bool = False) -> Dict[str, Any]:
         # 3. Real-time Domestic Precious Metals (RMB/gram): Shanghai Gold, Silver, Platinum
         gold_list = _fetch_domestic_metals(client)
 
+        # 3b. Commodities & Inflation strip: Brent Crude, LME Copper, Soybean Meal ETF (159985)
+        commodities = _fetch_commodities(client, parsed_gtimg)
+
         # 4. A-share industry board leaders & laggards
         boards_up, boards_down = _fetch_em_industry_boards(client)
 
@@ -884,6 +956,7 @@ def fetch_market_indices(force: bool = False) -> Dict[str, Any]:
         "cn": cn_list,
         "us": us_list,
         "gold": gold_list,
+        "commodities": commodities,
         "sectors": sectors,
         "boards_up": boards_up,
         "boards_down": boards_down,

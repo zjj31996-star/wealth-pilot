@@ -456,7 +456,7 @@ function renderOverview() {
     : "";
 
   const indicesCard =
-    idxData.gold?.length || idxData.cn?.length || idxData.us?.length
+    idxData.gold?.length || idxData.commodities?.length || idxData.cn?.length || idxData.us?.length
       ? `<div class="card market-indices-card">
           <div class="card-header" style="margin-bottom:10px;">
             <h3 class="card-title">${ICONS.trend} 金银铂 · A股 · 美股</h3>
@@ -469,6 +469,26 @@ function renderOverview() {
             </div>
           </div>
           ${goldStripHtml}
+          ${idxData.commodities?.length ? `<div class="indices-section">
+            <div class="indices-label">
+              <span>能源大宗与民生通胀</span>
+              <span>${esc(idxData.commodities[0]?.updated_at || "")}</span>
+            </div>
+            <div class="indices-grid cols-3-fixed">
+              ${idxData.commodities
+                .map((c) => {
+                  const cls = colorClass(c.change_pct);
+                  const sign = c.change_pct > 0 ? "+" : "";
+                  const dec = c.price >= 1000 ? 0 : (c.price < 10 ? 3 : 2);
+                  return `<div class="index-tile commodity-tile" onclick="openMarketDetail('commodities')">
+                    <div class="idx-name">${esc(c.name)} <span class="muted" style="font-size:10px;">${esc(c.symbol)}</span></div>
+                    <div class="idx-price num">${Number(c.price).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec })} <span class="muted" style="font-size:10px; font-weight:500;">${esc(c.unit || "")}</span></div>
+                    <div class="idx-chg num ${cls}">${sign}${c.change_pct.toFixed(2)}% · ${sign}${Number(c.change).toFixed(dec)}</div>
+                  </div>`;
+                })
+                .join("")}
+            </div>
+          </div>` : ""}
           ${idxData.cn?.length ? `<div class="indices-section">
             <div class="indices-label"><span>A股核心指数（含科创50/100）</span><span>${esc(idxData.cn[0]?.updated_at || "")}</span></div>
             <div class="indices-grid cols-3">${renderIdxTiles(idxData.cn.slice(0, 6), "indices")}</div>
@@ -2715,6 +2735,24 @@ window.openMarketDetail = (tab = "indices") => {
           .join("") || '<div class="muted">暂无实时行情</div>'}
       </div>
     </div>
+    ${d.commodities?.length ? `<div style="margin-bottom:14px;">
+      <div class="indices-label"><span>能源大宗与民生通胀（布伦特原油 · 伦铜 · 豆粕ETF）</span><span>${esc(d.commodities[0]?.updated_at || d.fetched_at || "")}</span></div>
+      <div class="indices-grid cols-3-fixed">
+        ${d.commodities
+          .map((c) => {
+            const cls = colorClass(c.change_pct);
+            const sign = c.change_pct > 0 ? "+" : "";
+            const dec = c.price >= 1000 ? 0 : (c.price < 10 ? 3 : 2);
+            return `<div class="index-tile commodity-tile" style="cursor:default;">
+              <div class="idx-name">${esc(c.name)} <span class="muted" style="font-size:10px;">${esc(c.symbol)}</span></div>
+              <div class="idx-price num">${Number(c.price).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec })} <span class="muted" style="font-size:10px;">${esc(c.unit || "")}</span></div>
+              <div class="idx-chg num ${cls}">${sign}${c.change_pct.toFixed(2)}% · ${sign}${Number(c.change).toFixed(dec)}</div>
+              <div class="muted" style="font-size:10px; margin-top:2px;">${esc(c.updated_at || "")}</div>
+            </div>`;
+          })
+          .join("")}
+      </div>
+    </div>` : ""}
     ${goldHoldings.length ? `<div class="divider-top" style="margin-bottom:12px;">
       <div class="indices-label"><span>我的黄金持仓（按 Au99.99 实时克价同步）</span><span>不含平台点差</span></div>
       <div class="sector-rank-list">
@@ -2825,18 +2863,19 @@ window.openMarketDetail = (tab = "indices") => {
     </div>` : ""}
   `;
 
+  const activeTab = tab === "commodities" ? "gold" : tab;
   openModal(
-    "金银铂 · A股 · 美股 · 行业全景",
+    "贵金属 · 大宗 · A股 · 美股 · 行业全景",
     `<div>
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:12px;">
         <div class="seg-tabs" style="margin-bottom:0; flex:1;">
-          <button type="button" class="seg-btn ${tab === "gold" ? "active" : ""}" onclick="openMarketDetail('gold')">金银铂</button>
-          <button type="button" class="seg-btn ${tab === "indices" ? "active" : ""}" onclick="openMarketDetail('indices')">全部指数 (${(d.cn || []).length + (d.us || []).length})</button>
-          <button type="button" class="seg-btn ${tab === "sectors" ? "active" : ""}" onclick="openMarketDetail('sectors')">行业涨跌 (${(d.sectors || []).length})</button>
+          <button type="button" class="seg-btn ${activeTab === "gold" ? "active" : ""}" onclick="openMarketDetail('gold')">贵金属·大宗</button>
+          <button type="button" class="seg-btn ${activeTab === "indices" ? "active" : ""}" onclick="openMarketDetail('indices')">全部指数 (${(d.cn || []).length + (d.us || []).length})</button>
+          <button type="button" class="seg-btn ${activeTab === "sectors" ? "active" : ""}" onclick="openMarketDetail('sectors')">行业涨跌 (${(d.sectors || []).length})</button>
         </div>
-        <button type="button" class="btn btn-xs btn-ghost" onclick="refreshIndices('${tab}')">刷新</button>
+        <button type="button" class="btn btn-xs btn-ghost" onclick="refreshIndices('${activeTab}')">刷新</button>
       </div>
-      ${tab === "gold" ? goldBody : tab === "sectors" ? sectorsBody : indicesBody}
+      ${activeTab === "gold" ? goldBody : activeTab === "sectors" ? sectorsBody : indicesBody}
     </div>`
   );
 };
