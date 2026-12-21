@@ -831,8 +831,16 @@ def _pull_sina_inner_futures_kline(
         "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_k=/"
         f"InnerFuturesNewService.getDailyKLine?symbol={inner_sym}"
     )
-    resp = client.get(url, headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"}, timeout=8.0)
-    if resp.status_code != 200:
+    resp = None
+    for _ in range(2):
+        try:
+            r = client.get(url, headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"}, timeout=10.0)
+            if r.status_code == 200 and "[" in r.text:
+                resp = r
+                break
+        except Exception:
+            continue
+    if resp is None:
         return []
     txt = resp.text
     s_idx = txt.find("[")
@@ -877,8 +885,16 @@ def _pull_sina_global_futures_kline(
         "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_k=/"
         f"GlobalFuturesService.getGlobalFuturesDailyKLine?symbol={sina_sym}"
     )
-    resp = client.get(url, headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"}, timeout=8.0)
-    if resp.status_code != 200:
+    resp = None
+    for _ in range(2):
+        try:
+            r = client.get(url, headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"}, timeout=10.0)
+            if r.status_code == 200 and "[" in r.text:
+                resp = r
+                break
+        except Exception:
+            continue
+    if resp is None:
         return []
     txt = resp.text
     s_idx = txt.find("[")
