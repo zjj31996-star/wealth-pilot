@@ -2707,7 +2707,7 @@ window.studySectorFromMarket = (sectorName, code) => {
 
 
 // ---------- Precious Metals & Commodities Sparkline + Detail Trend Modal ----------
-const _TREND_RANGE_LABELS = { "1m": "近1月", "3m": "近3月", "1y": "近1年" };
+const _TREND_RANGE_LABELS = { "1m": "近1月", "3m": "近3月", "1y": "近1年", "5y": "近5年" };
 const _TREND_META_FALLBACK = {
   "Au99.99": { name: "上海金", unit: "元/克", dec: 2 },
   "Ag": { name: "白银", unit: "元/克", dec: 3 },
@@ -2900,12 +2900,12 @@ function renderLargeTrendChartHtml(trendData, dec) {
         <circle cx="${last.x}" cy="${last.y}" r="6.5" fill="${strokeColor}" opacity="0.2"></circle>
         <circle id="trendActiveDot" cx="${last.x}" cy="${last.y}" r="3.6" fill="${strokeColor}" stroke="var(--surface)" stroke-width="1.6"></circle>
 
-        <text x="${padL}" y="${h - 7}" text-anchor="start" fill="var(--text-muted)" font-size="10">${esc(first.date.slice(5))}</text>
-        <text x="${w / 2}" y="${h - 7}" text-anchor="middle" fill="var(--text-muted)" font-size="10">${esc(mid.date.slice(5))}</text>
-        <text x="${w - padR}" y="${h - 7}" text-anchor="end" fill="var(--text-muted)" font-size="10">${esc(last.date.slice(5))}</text>
+        <text x="${padL}" y="${h - 7}" text-anchor="start" fill="var(--text-muted)" font-size="10">${esc(trendData.range === "5y" || first.date.slice(0, 4) !== last.date.slice(0, 4) ? first.date.slice(0, 7) : first.date.slice(5))}</text>
+        <text x="${w / 2}" y="${h - 7}" text-anchor="middle" fill="var(--text-muted)" font-size="10">${esc(trendData.range === "5y" || first.date.slice(0, 4) !== last.date.slice(0, 4) ? mid.date.slice(0, 7) : mid.date.slice(5))}</text>
+        <text x="${w - padR}" y="${h - 7}" text-anchor="end" fill="var(--text-muted)" font-size="10">${esc(trendData.range === "5y" || first.date.slice(0, 4) !== last.date.slice(0, 4) ? last.date.slice(0, 7) : last.date.slice(5))}</text>
       </svg>
       <div class="trend-source-foot muted">
-        <span>共 ${pts.length} 个交易日 · 日K收盘</span>
+        <span>共 ${trendData.total_days || pts.length} 个交易日${trendData.range === "5y" && (trendData.total_days || pts.length) < 600 ? "（合约上市以来）" : " · 日K收盘"}</span>
         <span>数据源：${esc(trendData.source || "-")}</span>
       </div>
     </div>
@@ -2977,7 +2977,7 @@ function bindTrendChartScrub(trendData, dec) {
 }
 
 window.openAssetTrendModal = async (symbol, range = "1m") => {
-  const rk = ["1m", "3m", "1y"].includes(range) ? range : "1m";
+  const rk = ["1m", "3m", "1y", "5y"].includes(range) ? range : "1m";
   if (!state.trendCache) state.trendCache = {};
   if (!state.sparkCache) state.sparkCache = {};
   state.activeTrendQuery = `${symbol}:${rk}`;
@@ -3035,7 +3035,7 @@ window.openAssetTrendModal = async (symbol, range = "1m") => {
         </div>
 
         <div class="seg-tabs" style="margin-bottom:10px;">
-          ${["1m", "3m", "1y"].map((k) => `<button type="button" class="seg-btn ${rk === k ? "active" : ""}" onclick="openAssetTrendModal('${esc(symbol)}', '${k}')">${_TREND_RANGE_LABELS[k]}</button>`).join("")}
+          ${["1m", "3m", "1y", "5y"].map((k) => `<button type="button" class="seg-btn ${rk === k ? "active" : ""}" onclick="openAssetTrendModal('${esc(symbol)}', '${k}')">${_TREND_RANGE_LABELS[k]}</button>`).join("")}
         </div>
 
         ${bodyArea}

@@ -760,7 +760,27 @@ _TREND_RANGE_POINTS: Dict[str, int] = {
     "1m": 22,
     "3m": 66,
     "1y": 252,
+    "5y": 1260,
 }
+
+def _downsample_trend_points(points: List[Dict[str, Any]], target_max: int = 252) -> List[Dict[str, Any]]:
+    """Downsample long multi-year series while strictly preserving first, last, and exact global high/low points."""
+    n = len(points)
+    if n <= target_max:
+        return points
+    global_max_idx = max(range(n), key=lambda i: float(points[i]["price"]))
+    global_min_idx = min(range(n), key=lambda i: float(points[i]["price"]))
+    must_keep = {0, n - 1, global_max_idx, global_min_idx}
+
+    buckets = max(1, target_max - len(must_keep))
+    step = (n - 2) / float(buckets)
+    selected = set(must_keep)
+    for b in range(buckets):
+        idx = 1 + int(round(b * step))
+        if 0 <= idx < n:
+            selected.add(idx)
+    return [points[i] for i in sorted(selected)]
+
 
 
 def _resolve_trend_symbol(raw_symbol: str) -> str:
@@ -952,7 +972,7 @@ def _pull_etf_daily_kline(
 
 
 def fetch_asset_trend(symbol: str, range_key: str = "1m") -> Dict[str, Any]:
-    """Fetch 1m / 3m / 1y daily K-line trend for the 6 precious metal & commodity assets with a 10-min cache."""
+    """Fetch 1m / 3m / 1y / 5y daily K-line trend for the 6 precious metal & commodity assets with a 10-min cache."""
     canon_sym = _resolve_trend_symbol(symbol)
     spec = _TREND_ASSET_SPECS[canon_sym]
     rk = (range_key or "1m").strip().lower()
@@ -980,7 +1000,7 @@ def fetch_asset_trend(symbol: str, range_key: str = "1m") -> Dict[str, Any]:
                                 float(spec["divisor"]),
                                 int(spec["dec"]),
                                 canon_sym,
-                                limit=260,
+                                limit=1300,
                             )
                             if all_points:
                                 used_source = "新浪财经"
@@ -989,7 +1009,7 @@ def fetch_asset_trend(symbol: str, range_key: str = "1m") -> Dict[str, Any]:
                     if not all_points:
                         try:
                             all_points = _pull_em_daily_kline(
-                                client, spec["secid"], float(spec["divisor"]), int(spec["dec"]), limit=260
+                                client, spec["secid"], float(spec["divisor"]), int(spec["dec"]), limit=1300
                             )
                             if all_points:
                                 used_source = "东方财富"
@@ -997,15 +1017,15 @@ def fetch_asset_trend(symbol: str, range_key: str = "1m") -> Dict[str, Any]:
                             all_points = []
                 elif kind == "em_kline":
                     all_points = _pull_em_daily_kline(
-                        client, spec["secid"], float(spec["divisor"]), int(spec["dec"]), limit=260
+                        client, spec["secid"], float(spec["divisor"]), int(spec["dec"]), limit=1300
                     )
                 elif kind == "sina_gf":
                     all_points = _pull_sina_global_futures_kline(
-                        client, spec["sina_sym"], int(spec["dec"]), limit=260
+                        client, spec["sina_sym"], int(spec["dec"]), limit=1300
                     )
                 elif kind == "etf_kline":
                     all_points, used_source = _pull_etf_daily_kline(
-                        client, spec["gtimg"], spec["secid"], int(spec["dec"]), limit=260
+                        client, spec["gtimg"], spec["secid"], int(spec["dec"]), limit=1300
                     )
         except Exception:
             all_points = []
@@ -1022,26 +1042,30 @@ def fetch_asset_trend(symbol: str, range_key: str = "1m") -> Dict[str, Any]:
 
     limit_n = _TREND_RANGE_POINTS[rk]
     sliced = all_points[-limit_n:] if all_points else []
+    total_days = len(sliced)
     dec = int(spec["dec"])
 
-    if len(sliced) >= 2:
+    if total_days >= 2:
         first_p = float(sliced[0]["price"])
         last_p = float(sliced[-1]["price"])
         chg_pct = round(((last_p - first_p) / first_p * 100.0), 2) if first_p > 0 else 0.0
         high_p = round(max(float(p["price"]) for p in sliced), dec)
         low_p = round(min(float(p["price"]) for p in sliced), dec)
-    elif len(sliced) == 1:
+    elif total_days == 1:
         only_p = round(float(sliced[0]["price"]), dec)
         chg_pct, high_p, low_p = 0.0, only_p, only_p
     else:
         chg_pct, high_p, low_p = 0.0, 0.0, 0.0
+
+    chart_points = _downsample_trend_points(sliced, target_max=252) if rk == "5y" else sliced
 
     return {
         "symbol": canon_sym,
         "name": spec["name"],
         "unit": spec["unit"],
         "range": rk,
-        "points": sliced,
+        "points": chart_points,
+        "total_days": total_days,
         "change_pct": chg_pct,
         "high": high_p,
         "low": low_p,
