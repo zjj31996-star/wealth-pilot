@@ -80,6 +80,7 @@ from .db import (
 from .market import (
     estimate_cn_funds_intraday_batch,
     fetch_1y_risk_stats,
+    fetch_asset_trend,
     fetch_market_indices,
     lookup_quote,
     sync_all_prices,
@@ -1062,6 +1063,14 @@ def api_lookup_quote(code: str, market: str = "auto") -> Dict[str, Any]:
 @app.get("/api/market/indices", dependencies=[Depends(require_auth)])
 def api_market_indices(force: bool = False) -> Dict[str, Any]:
     return fetch_market_indices(force=force)
+
+
+@app.get("/api/market/trend", dependencies=[Depends(require_auth)])
+def api_market_trend(symbol: str, range: str = "1m") -> Dict[str, Any]:
+    try:
+        return fetch_asset_trend(symbol=symbol, range_key=range)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/market/sync", dependencies=[Depends(require_auth)])

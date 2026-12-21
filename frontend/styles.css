@@ -1006,6 +1006,138 @@ input:focus, select:focus, textarea:focus {
   border-color: rgba(249, 115, 22, 0.22);
 }
 
+/* Mini Sparkline & Asset Trend Detail Modal */
+.tile-spark-wrap {
+  margin-top: 5px;
+  height: 24px;
+  width: 100%;
+  overflow: hidden;
+}
+
+.tile-spark-wrap.modal-spark {
+  height: 28px;
+  margin-top: 6px;
+}
+
+.tile-spark-wrap:empty {
+  display: none;
+}
+
+.mini-spark-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.tile-foot-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 10px;
+  margin-top: 3px;
+}
+
+.trend-modal-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.trend-stat-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+
+.trend-cur-price {
+  font-size: 21px;
+  font-weight: 800;
+  line-height: 1.15;
+  color: var(--text);
+}
+
+.trend-unit {
+  font-size: 11.5px;
+  font-weight: 500;
+  margin-left: 2px;
+}
+
+.trend-range-pill {
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.trend-hl-box {
+  text-align: right;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-sec);
+  flex-shrink: 0;
+}
+
+.trend-hl-box b {
+  color: var(--text);
+  font-weight: 700;
+  margin-left: 4px;
+}
+
+.trend-chart-stage {
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  padding: 8px 10px 7px;
+}
+
+.trend-hover-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  margin-bottom: 2px;
+  min-height: 18px;
+}
+
+.trend-detail-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  touch-action: pan-y;
+  cursor: crosshair;
+  user-select: none;
+}
+
+.trend-source-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  margin-top: 2px;
+}
+
+.trend-empty-box {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 160px;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  border: 1px dashed var(--border-strong);
+  font-size: 12.5px;
+}
+
+
 .sector-rank-list {
   display: flex;
   flex-direction: column;

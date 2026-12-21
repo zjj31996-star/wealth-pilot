@@ -670,6 +670,369 @@ _COMMODITY_SINA_SPECS = [
     ("hf_CAD", "LME_CU", "伦铜", "美元/吨", 0),
 ]
 
+_TREND_CACHE_TTL = 600.0
+_TREND_SPARK_STALE_MAX = 3600.0
+_TREND_SERIES_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+_TREND_ASSET_SPECS: Dict[str, Dict[str, Any]] = {
+    "Au99.99": {
+        "symbol": "Au99.99",
+        "name": "上海金",
+        "unit": "元/克",
+        "dec": 2,
+        "kind": "metal_kline",
+        "secid": "118.AU9999",
+        "sina_inner": "AU0",
+        "divisor": 1.0,
+        "source": "东方财富",
+    },
+    "Ag": {
+        "symbol": "Ag",
+        "name": "白银",
+        "unit": "元/克",
+        "dec": 3,
+        "kind": "metal_kline",
+        "secid": "118.AGTD",
+        "sina_inner": "AG0",
+        "divisor": 1000.0,
+        "source": "东方财富",
+    },
+    "Pt99.95": {
+        "symbol": "Pt99.95",
+        "name": "铂金",
+        "unit": "元/克",
+        "dec": 2,
+        "kind": "metal_kline",
+        "secid": "118.PT9995",
+        "sina_inner": "PT0",
+        "divisor": 1.0,
+        "source": "东方财富",
+    },
+    "BRENT": {
+        "symbol": "BRENT",
+        "name": "布伦特原油",
+        "unit": "美元/桶",
+        "dec": 2,
+        "kind": "sina_gf",
+        "sina_sym": "OIL",
+        "source": "新浪财经",
+    },
+    "LME_CU": {
+        "symbol": "LME_CU",
+        "name": "伦铜",
+        "unit": "美元/吨",
+        "dec": 0,
+        "kind": "sina_gf",
+        "sina_sym": "CAD",
+        "source": "新浪财经",
+    },
+    "159985": {
+        "symbol": "159985",
+        "name": "豆粕ETF",
+        "unit": "元",
+        "dec": 3,
+        "kind": "etf_kline",
+        "gtimg": "sz159985",
+        "secid": "0.159985",
+        "divisor": 1.0,
+        "source": "腾讯财经",
+    },
+}
+
+_TREND_SYMBOL_ALIASES: Dict[str, str] = {
+    "AU99.99": "Au99.99",
+    "AU9999": "Au99.99",
+    "AG": "Ag",
+    "AGTD": "Ag",
+    "PT99.95": "Pt99.95",
+    "PT9995": "Pt99.95",
+    "BRENT": "BRENT",
+    "OIL": "BRENT",
+    "HF_OIL": "BRENT",
+    "LME_CU": "LME_CU",
+    "CAD": "LME_CU",
+    "HF_CAD": "LME_CU",
+    "159985": "159985",
+    "SZ159985": "159985",
+}
+
+_TREND_RANGE_POINTS: Dict[str, int] = {
+    "1m": 22,
+    "3m": 66,
+    "1y": 252,
+}
+
+
+def _resolve_trend_symbol(raw_symbol: str) -> str:
+    key = (raw_symbol or "").strip()
+    if key in _TREND_ASSET_SPECS:
+        return key
+    mapped = _TREND_SYMBOL_ALIASES.get(key.upper())
+    if mapped and mapped in _TREND_ASSET_SPECS:
+        return mapped
+    raise ValueError(f"暂不支持该标的的历史走势: {raw_symbol}")
+
+
+def _get_cached_spark(symbol: str, count: int = 20) -> List[float]:
+    """Non-blocking read of recent close points from in-memory trend cache."""
+    entry = _TREND_SERIES_CACHE.get(symbol)
+    if not entry:
+        return []
+    ts, payload = entry
+    if time.time() - ts > _TREND_SPARK_STALE_MAX:
+        return []
+    pts = payload.get("points") or []
+    if len(pts) < 2:
+        return []
+    return [float(p["price"]) for p in pts[-count:]]
+
+
+def _pull_em_daily_kline(
+    client: httpx.Client,
+    secid: str,
+    divisor: float,
+    dec: int,
+    limit: int = 260,
+) -> List[Dict[str, Any]]:
+    url = (
+        "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+        f"?secid={secid}&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55"
+        f"&klt=101&fqt=1&end=20500101&lmt={limit}"
+    )
+    resp = client.get(url, headers={**HEADERS, "Referer": "https://quote.eastmoney.com/"}, timeout=4.0)
+    if resp.status_code != 200:
+        return []
+    klines = (((resp.json() or {}).get("data") or {}).get("klines")) or []
+    out: List[Dict[str, Any]] = []
+    for row in klines:
+        parts = str(row).split(",")
+        if len(parts) < 3:
+            continue
+        dt = parts[0].strip()
+        try:
+            close_v = float(parts[2]) / divisor
+        except Exception:
+            continue
+        if dt and close_v > 0:
+            out.append({"date": dt, "price": round(close_v, dec)})
+    return out
+
+
+
+def _pull_sina_inner_futures_kline(
+    client: httpx.Client,
+    inner_sym: str,
+    divisor: float,
+    dec: int,
+    canon_sym: str,
+    limit: int = 260,
+) -> List[Dict[str, Any]]:
+    url = (
+        "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_k=/"
+        f"InnerFuturesNewService.getDailyKLine?symbol={inner_sym}"
+    )
+    resp = client.get(url, headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"}, timeout=8.0)
+    if resp.status_code != 200:
+        return []
+    txt = resp.text
+    s_idx = txt.find("[")
+    e_idx = txt.rfind("]")
+    if s_idx == -1 or e_idx == -1 or e_idx <= s_idx:
+        return []
+    arr = json.loads(txt[s_idx : e_idx + 1])
+    if not isinstance(arr, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in arr[-limit:]:
+        if not isinstance(item, dict):
+            continue
+        dt = str(item.get("d") or item.get("date") or "").strip()
+        try:
+            close_v = float(item.get("c") or item.get("close") or 0) / divisor
+        except Exception:
+            continue
+        if dt and close_v > 0:
+            out.append({"date": dt, "price": round(close_v, dec)})
+
+    # Append today's live spot quote if daily kline ends on previous trading day
+    cached_idx = _INDEX_CACHE.get("data") or {}
+    for g in cached_idx.get("gold") or []:
+        if g.get("symbol") == canon_sym and float(g.get("price") or 0) > 0:
+            upd = str(g.get("updated_at") or "").strip()
+            mmdd = upd[:5] if len(upd) >= 5 and upd[2] == "-" else _now_cn().strftime("%m-%d")
+            full_dt = f"{_now_cn().year}-{mmdd}"
+            if out and out[-1]["date"] < full_dt:
+                out.append({"date": full_dt, "price": round(float(g["price"]), dec)})
+            break
+    return out[-limit:]
+
+
+def _pull_sina_global_futures_kline(
+    client: httpx.Client,
+    sina_sym: str,
+    dec: int,
+    limit: int = 260,
+) -> List[Dict[str, Any]]:
+    url = (
+        "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_k=/"
+        f"GlobalFuturesService.getGlobalFuturesDailyKLine?symbol={sina_sym}"
+    )
+    resp = client.get(url, headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"}, timeout=8.0)
+    if resp.status_code != 200:
+        return []
+    txt = resp.text
+    s_idx = txt.find("[")
+    e_idx = txt.rfind("]")
+    if s_idx == -1 or e_idx == -1 or e_idx <= s_idx:
+        return []
+    arr = json.loads(txt[s_idx : e_idx + 1])
+    if not isinstance(arr, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in arr[-limit:]:
+        if not isinstance(item, dict):
+            continue
+        dt = str(item.get("date") or "").strip()
+        try:
+            close_v = float(item.get("close") or 0)
+        except Exception:
+            continue
+        if dt and close_v > 0:
+            out.append({"date": dt, "price": round(close_v, dec)})
+    return out
+
+
+def _pull_etf_daily_kline(
+    client: httpx.Client,
+    gtimg_code: str,
+    em_secid: str,
+    dec: int,
+    limit: int = 260,
+) -> Tuple[List[Dict[str, Any]], str]:
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={gtimg_code},day,,,{limit},qfq"
+    try:
+        resp = client.get(url, headers=HEADERS, timeout=8.0)
+        if resp.status_code == 200:
+            node = ((resp.json() or {}).get("data") or {}).get(gtimg_code) or {}
+            rows = node.get("qfqday") or node.get("day") or []
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                if len(r) < 3:
+                    continue
+                dt = str(r[0]).strip()
+                try:
+                    close_v = float(r[2])
+                except Exception:
+                    continue
+                if dt and close_v > 0:
+                    out.append({"date": dt, "price": round(close_v, dec)})
+            if out:
+                return out, "腾讯财经"
+    except Exception:
+        pass
+
+    pts = _pull_em_daily_kline(client, em_secid, 1.0, dec, limit=limit)
+    return pts, "东方财富"
+
+
+def fetch_asset_trend(symbol: str, range_key: str = "1m") -> Dict[str, Any]:
+    """Fetch 1m / 3m / 1y daily K-line trend for the 6 precious metal & commodity assets with a 10-min cache."""
+    canon_sym = _resolve_trend_symbol(symbol)
+    spec = _TREND_ASSET_SPECS[canon_sym]
+    rk = (range_key or "1m").strip().lower()
+    if rk not in _TREND_RANGE_POINTS:
+        rk = "1m"
+
+    now_ts = time.time()
+    cached_entry = _TREND_SERIES_CACHE.get(canon_sym)
+    all_points: List[Dict[str, Any]] = []
+    used_source = spec["source"]
+
+    if cached_entry and (now_ts - cached_entry[0] < _TREND_CACHE_TTL):
+        all_points = cached_entry[1].get("points") or []
+        used_source = cached_entry[1].get("source") or used_source
+    else:
+        try:
+            with httpx.Client(follow_redirects=True) as client:
+                kind = spec["kind"]
+                if kind == "metal_kline":
+                    if spec.get("sina_inner"):
+                        try:
+                            all_points = _pull_sina_inner_futures_kline(
+                                client,
+                                spec["sina_inner"],
+                                float(spec["divisor"]),
+                                int(spec["dec"]),
+                                canon_sym,
+                                limit=260,
+                            )
+                            if all_points:
+                                used_source = "新浪财经"
+                        except Exception:
+                            all_points = []
+                    if not all_points:
+                        try:
+                            all_points = _pull_em_daily_kline(
+                                client, spec["secid"], float(spec["divisor"]), int(spec["dec"]), limit=260
+                            )
+                            if all_points:
+                                used_source = "东方财富"
+                        except Exception:
+                            all_points = []
+                elif kind == "em_kline":
+                    all_points = _pull_em_daily_kline(
+                        client, spec["secid"], float(spec["divisor"]), int(spec["dec"]), limit=260
+                    )
+                elif kind == "sina_gf":
+                    all_points = _pull_sina_global_futures_kline(
+                        client, spec["sina_sym"], int(spec["dec"]), limit=260
+                    )
+                elif kind == "etf_kline":
+                    all_points, used_source = _pull_etf_daily_kline(
+                        client, spec["gtimg"], spec["secid"], int(spec["dec"]), limit=260
+                    )
+        except Exception:
+            all_points = []
+
+        if all_points:
+            _TREND_SERIES_CACHE[canon_sym] = (
+                now_ts,
+                {"points": all_points, "source": used_source},
+            )
+        elif cached_entry:
+            # Graceful fallback to stale cache if upstream temporarily blips
+            all_points = cached_entry[1].get("points") or []
+            used_source = cached_entry[1].get("source") or used_source
+
+    limit_n = _TREND_RANGE_POINTS[rk]
+    sliced = all_points[-limit_n:] if all_points else []
+    dec = int(spec["dec"])
+
+    if len(sliced) >= 2:
+        first_p = float(sliced[0]["price"])
+        last_p = float(sliced[-1]["price"])
+        chg_pct = round(((last_p - first_p) / first_p * 100.0), 2) if first_p > 0 else 0.0
+        high_p = round(max(float(p["price"]) for p in sliced), dec)
+        low_p = round(min(float(p["price"]) for p in sliced), dec)
+    elif len(sliced) == 1:
+        only_p = round(float(sliced[0]["price"]), dec)
+        chg_pct, high_p, low_p = 0.0, only_p, only_p
+    else:
+        chg_pct, high_p, low_p = 0.0, 0.0, 0.0
+
+    return {
+        "symbol": canon_sym,
+        "name": spec["name"],
+        "unit": spec["unit"],
+        "range": rk,
+        "points": sliced,
+        "change_pct": chg_pct,
+        "high": high_p,
+        "low": low_p,
+        "source": used_source,
+    }
+
+
 
 def _fetch_domestic_metals(client: httpx.Client) -> List[Dict[str, Any]]:
     """Fetch domestic RMB/gram quotes for Shanghai Gold, Silver, and Platinum in order."""
@@ -734,6 +1097,7 @@ def _fetch_domestic_metals(client: httpx.Client) -> List[Dict[str, Any]]:
             "change": chg,
             "change_pct": pct,
             "updated_at": item["updated_at"] or _now_cn().strftime("%m-%d %H:%M"),
+            "spark": _get_cached_spark(sym),
         })
     return out
 
@@ -784,6 +1148,7 @@ def _fetch_commodities(client: httpx.Client, parsed_gtimg: Dict[str, Dict[str, A
             "change": chg,
             "change_pct": pct,
             "updated_at": item["updated_at"] or _now_cn().strftime("%m-%d %H:%M"),
+            "spark": _get_cached_spark(sym),
         })
 
     meal = parsed_gtimg.get("v_sz159985")
@@ -796,6 +1161,7 @@ def _fetch_commodities(client: httpx.Client, parsed_gtimg: Dict[str, Dict[str, A
             "change": meal["change"],
             "change_pct": meal["change_pct"],
             "updated_at": meal["updated_at"] or _now_cn().strftime("%m-%d %H:%M"),
+            "spark": _get_cached_spark("159985"),
         })
     return out
 
