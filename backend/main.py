@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import re
+import secrets
 import time
 from datetime import date
 from pathlib import Path
@@ -106,7 +107,49 @@ def _startup() -> None:
     recover_interrupted_ai_jobs()
 
 
-# ---------- Auth ----------
+# ---------- Auth & Login Rate Limit ----------
+_LOGIN_FAIL_WINDOW = 300.0
+_LOGIN_MAX_ATTEMPTS = 5
+_LOGIN_FAILS: Dict[str, List[float]] = {}
+
+
+def _get_client_ip(request: Request) -> str:
+    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf_ip:
+        return cf_ip
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    return (request.client.host if request.client else "unknown") or "unknown"
+
+
+def _check_login_rate_limit(ip: str) -> None:
+    now = time.time()
+    recent = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < _LOGIN_FAIL_WINDOW]
+    if recent:
+        _LOGIN_FAILS[ip] = recent
+    elif ip in _LOGIN_FAILS:
+        del _LOGIN_FAILS[ip]
+    if len(recent) >= _LOGIN_MAX_ATTEMPTS:
+        wait_sec = max(1, int(_LOGIN_FAIL_WINDOW - (now - recent[0])))
+        raise HTTPException(
+            status_code=429,
+            detail=f"连续输错密码次数过多，请 {wait_sec} 秒后再试",
+        )
+
+
+def _record_login_fail(ip: str) -> None:
+    now = time.time()
+    recent = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < _LOGIN_FAIL_WINDOW]
+    recent.append(now)
+    _LOGIN_FAILS[ip] = recent
+    # Prune stale keys periodically to bound memory
+    if len(_LOGIN_FAILS) > 256:
+        stale = [k for k, v in _LOGIN_FAILS.items() if not v or now - v[-1] >= _LOGIN_FAIL_WINDOW]
+        for k in stale:
+            _LOGIN_FAILS.pop(k, None)
+
+
 def _sign_token(expires_at: int) -> str:
     secret = get_setting("session_secret", "fallback-secret").encode("utf-8")
     payload = str(expires_at)
@@ -396,9 +439,13 @@ def health() -> Dict[str, Any]:
 
 
 @app.post("/api/auth/login")
-def login(req: LoginReq) -> Dict[str, Any]:
+def login(req: LoginReq, request: Request) -> Dict[str, Any]:
+    ip = _get_client_ip(request)
+    _check_login_rate_limit(ip)
     if not verify_password(req.password, get_setting("password_hash", "")):
+        _record_login_fail(ip)
         raise HTTPException(status_code=401, detail="密码错误")
+    _LOGIN_FAILS.pop(ip, None)
     expires_at = int(time.time()) + 30 * 24 * 3600
     return {
         "token": _sign_token(expires_at),
@@ -412,7 +459,15 @@ def change_password(req: PasswordChangeReq) -> Dict[str, Any]:
     if not verify_password(req.old_password, get_setting("password_hash", "")):
         raise HTTPException(status_code=400, detail="原密码不正确")
     update_password(req.new_password)
-    return {"ok": True, "message": "密码已更新"}
+    # Rotate session_secret so all previously issued tokens across other devices are immediately revoked
+    set_setting("session_secret", secrets.token_hex(32))
+    expires_at = int(time.time()) + 30 * 24 * 3600
+    return {
+        "ok": True,
+        "message": "密码已更新，其余旧设备登录凭证已自动失效",
+        "token": _sign_token(expires_at),
+        "expires_at": expires_at,
+    }
 
 
 def _enrich_holdings_intraday(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -458,6 +513,54 @@ def get_dashboard() -> Dict[str, Any]:
         summary["has_intraday_est"] = False
         summary["est_updated_at"] = None
     return {"summary": summary, "settings": get_all_settings_public()}
+
+
+@app.get("/api/bootstrap", dependencies=[Depends(require_auth)])
+def get_bootstrap(full: bool = False) -> Dict[str, Any]:
+    """Single-roundtrip initial payload to eliminate first-screen request fan-out."""
+    summary = compute_portfolio_summary()
+    enriched = _enrich_holdings_intraday(list_holdings())
+    est_items = [h for h in enriched if h.get("est_day_pnl") is not None]
+    if est_items:
+        est_total = sum(
+            float(h["day_pnl"] or 0) if h.get("price_is_today") else float(h["est_day_pnl"] or 0)
+            for h in enriched
+            if h.get("shares", 0) > 0
+        )
+        summary["est_day_profit"] = round(est_total, 2)
+        summary["has_intraday_est"] = True
+        summary["est_updated_at"] = est_items[0].get("est_updated_at")
+    else:
+        summary["est_day_profit"] = summary.get("day_profit", 0.0)
+        summary["has_intraday_est"] = False
+        summary["est_updated_at"] = None
+
+    settings = get_all_settings_public()
+    budget = float(settings.get("monthly_budget") or 2000.0)
+    try:
+        indices = fetch_market_indices(force=False)
+    except Exception:
+        indices = None
+
+    payload: Dict[str, Any] = {
+        "dashboard": {"summary": summary, "settings": settings},
+        "accounts": list_accounts(),
+        "holdings": enriched,
+        "watchlist": list_watchlist(),
+        "dca_plans": list_dca_plans(),
+        "drafts": list_drafts("pending"),
+        "ai_status": get_ai_job_status(),
+        "indices": indices,
+        "rebalance_sim": simulate_incremental_rebalance(budget),
+    }
+    if full:
+        payload["transactions"] = list_transactions(100)
+        payload["allocations"] = list_allocation_targets()
+        payload["knowledge"] = list_knowledge_cards()
+        payload["logs"] = list_learning_logs()
+        payload["backups"] = list_db_backups()
+        payload["ai_messages"] = list_ai_messages(60)
+    return payload
 
 
 @app.put("/api/settings", dependencies=[Depends(require_auth)])
@@ -790,6 +893,34 @@ def api_list_backups() -> List[Dict[str, Any]]:
 @app.post("/api/backups", dependencies=[Depends(require_auth)])
 def api_create_backup(tag: str = "manual") -> Dict[str, Any]:
     return create_db_backup(tag)
+
+
+@app.get("/api/backups/download", dependencies=[Depends(require_auth)])
+def api_download_backup(file: str = ""):
+    backup_dir = BASE_DIR / "data" / "backups"
+    if file:
+        safe_name = Path(file).name
+        if not re.match(r"^wealth_[0-9A-Za-z_-]+\.db$", safe_name):
+            raise HTTPException(status_code=400, detail="无效的备份文件名")
+        target = backup_dir / safe_name
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="备份文件不存在")
+    else:
+        bk = create_db_backup("download")
+        target = Path(bk["path"])
+        # Retain at most 20 recent backups to prevent unbounded disk growth
+        all_bks = sorted(backup_dir.glob("wealth_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old_p in all_bks[20:]:
+            try:
+                old_p.unlink()
+            except Exception:
+                pass
+    return FileResponse(
+        path=str(target),
+        media_type="application/octet-stream",
+        filename=target.name,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/api/backups/{backup_file}/restore", dependencies=[Depends(require_auth)])

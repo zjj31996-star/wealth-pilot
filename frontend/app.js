@@ -18,10 +18,11 @@ const state = {
   drafts: [],
   transactions: [],
   allocations: [],
-  knowledge: null,
+  knowledge: { cards: [], stats: { mastered: 0, total: 0, ai_pushed: 0 } },
   logs: [],
   backups: [],
   aiMessages: [],
+  loadedTabs: { record: false, academy: false, settings: false },
   aiSending: false,
   pendingImageData: null,
   pendingImageMime: "image/jpeg",
@@ -243,49 +244,63 @@ function renderGrowthSVG(snaps, mode) {
 }
 
 // ---------- Data Loading ----------
+async function ensureTabData(tab, force = false) {
+  if (!state.token) return;
+  if (!state.loadedTabs) state.loadedTabs = { record: false, academy: false, settings: false };
+  if (tab === "record" && (force || !state.loadedTabs.record)) {
+    state.transactions = await api("/api/transactions?limit=100").catch(() => state.transactions || []);
+    state.loadedTabs.record = true;
+  } else if (tab === "academy" && (force || !state.loadedTabs.academy)) {
+    const [knowledge, logs, aiMsgs] = await Promise.all([
+      api("/api/knowledge").catch(() => state.knowledge),
+      api("/api/learning-logs").catch(() => state.logs || []),
+      api("/api/ai/messages").catch(() => state.aiMessages || []),
+    ]);
+    if (knowledge) state.knowledge = knowledge;
+    state.logs = logs;
+    state.aiMessages = aiMsgs;
+    state.loadedTabs.academy = true;
+  } else if (tab === "settings" && (force || !state.loadedTabs.settings)) {
+    const [allocs, backups] = await Promise.all([
+      api("/api/allocations").catch(() => state.allocations || []),
+      api("/api/backups").catch(() => state.backups || []),
+    ]);
+    state.allocations = allocs;
+    state.backups = backups;
+    state.loadedTabs.settings = true;
+  }
+}
+
 async function refreshAll() {
-  const [dash, accounts, holdings, watchlist, dcaPlans, drafts, txs, allocs, knowledge, logs, backups, aiMsgs, aiStatus, indices] = await Promise.all([
-    api("/api/dashboard"),
-    api("/api/accounts"),
-    api("/api/holdings"),
-    api("/api/watchlist"),
-    api("/api/dca-plans"),
-    api("/api/drafts?status=pending"),
-    api("/api/transactions?limit=100"),
-    api("/api/allocations"),
-    api("/api/knowledge"),
-    api("/api/learning-logs"),
-    api("/api/backups").catch(() => []),
-    api("/api/ai/messages").catch(() => []),
-    api("/api/ai/status").catch(() => ({ processing: false })),
-    api("/api/market/indices").catch(() => null),
-  ]);
-  state.dashboard = dash;
-  state.accounts = accounts;
-  state.holdings = holdings;
-  state.watchlist = watchlist;
-  state.dcaPlans = dcaPlans;
-  state.drafts = drafts;
-  state.transactions = txs;
-  state.allocations = allocs;
-  state.knowledge = knowledge;
-  state.logs = logs;
-  state.backups = backups;
-  state.aiMessages = aiMsgs;
-  if (indices) state.indices = indices;
-  if (aiStatus && aiStatus.processing) {
+  const boot = await api("/api/bootstrap");
+  state.dashboard = boot.dashboard;
+  state.accounts = boot.accounts || [];
+  state.holdings = boot.holdings || [];
+  state.watchlist = boot.watchlist || [];
+  state.dcaPlans = boot.dca_plans || [];
+  state.drafts = boot.drafts || [];
+  if (boot.indices) state.indices = boot.indices;
+  if (!state.rebalanceSim && boot.rebalance_sim) {
+    state.rebalanceSim = boot.rebalance_sim;
+  }
+  if (boot.ai_status && boot.ai_status.processing) {
     state.aiSending = true;
     startAiPolling();
   }
 
-  if (!state.rebalanceSim) {
-    state.rebalanceSim = await api(`/api/rebalance/simulate?new_cash=${dash.settings.monthly_budget || 2000}`);
+  // Only refresh currently visible secondary tab instead of fanning out 14 requests on first load
+  if (["record", "academy", "settings"].includes(state.activeTab)) {
+    await ensureTabData(state.activeTab, true);
+  } else if (state.loadedTabs) {
+    state.loadedTabs.record = false;
+    state.loadedTabs.academy = false;
+    state.loadedTabs.settings = false;
   }
 
-  document.getElementById("topbarSub").textContent = `小豆私有库 · ${dash.summary.as_of.slice(5)}`;
+  document.getElementById("topbarSub").textContent = `个人私有库 · ${state.dashboard.summary.as_of.slice(5)}`;
   const badge = document.getElementById("draftBadge");
-  if (drafts.length > 0) {
-    badge.textContent = drafts.length;
+  if (state.drafts.length > 0) {
+    badge.textContent = state.drafts.length;
     badge.classList.remove("hidden");
   } else {
     badge.classList.add("hidden");
@@ -298,6 +313,11 @@ function switchTab(tab) {
   document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("hidden", p.id !== `tab-${tab}`));
   renderActiveTab();
+  if (["record", "academy", "settings"].includes(tab) && !state.loadedTabs?.[tab]) {
+    ensureTabData(tab, false).then(() => {
+      if (state.activeTab === tab) renderActiveTab();
+    }).catch(() => {});
+  }
 }
 
 function renderActiveTab() {
@@ -2124,9 +2144,12 @@ function renderSettings() {
     <div class="card">
       <div class="card-header">
         <h3 class="card-title">${ICONS.database} 数据快照备份与一键回滚</h3>
-        <button class="btn btn-xs btn-soft" onclick="manualBackup()">立即备份</button>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <button class="btn btn-xs btn-soft" onclick="downloadDbBackup()">下载到本机</button>
+          <button class="btn btn-xs btn-ghost" onclick="manualBackup()">立即备份</button>
+        </div>
       </div>
-      <div class="muted" style="margin-bottom:10px;">小豆 AI 帮你改错数据时，可在此一键回滚到修改前快照。</div>
+      <div class="muted" style="margin-bottom:10px;">写操作前自动留存快照可一键回滚；建议定期点「下载到本机」留存异地备份（含个人配置请勿公开分享）。</div>
       ${bkRows}
     </div>
 
@@ -2217,8 +2240,12 @@ function renderSettings() {
     e.preventDefault();
     const fd = new FormData(e.target);
     try {
-      await api("/api/auth/change-password", { method: "POST", body: JSON.stringify({ old_password: fd.get("old_password"), new_password: fd.get("new_password") }) });
-      e.target.reset(); toast("密码已修改"); await refreshAll();
+      const res = await api("/api/auth/change-password", { method: "POST", body: JSON.stringify({ old_password: fd.get("old_password"), new_password: fd.get("new_password") }) });
+      if (res && res.token) {
+        state.token = res.token;
+        localStorage.setItem("wp_token", res.token);
+      }
+      e.target.reset(); toast(res?.message || "密码已修改"); await refreshAll();
     } catch (err) { toast(err.message); }
   };
 }
@@ -2400,6 +2427,32 @@ window.manualBackup = async () => {
   await api("/api/backups?tag=manual", { method: "POST" });
   toast("快照备份已创建"); await refreshAll();
 };
+window.downloadDbBackup = async (file = "") => {
+  try {
+    toast("正在生成 SQLite 热备并下载…");
+    const qs = file ? `?file=${encodeURIComponent(file)}` : "";
+    const resp = await fetch(buildUrl(`/api/backups/download${qs}`), {
+      headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
+    });
+    if (!resp.ok) throw new Error(`下载失败 (${resp.status})`);
+    const blob = await resp.blob();
+    const cd = resp.headers.get("content-disposition") || "";
+    const m = cd.match(/filename="?([^";]+)"?/i);
+    const fname = m ? m[1] : (file || `wealthpilot_backup_${new Date().toISOString().slice(0, 10)}.db`);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast(`已下载账本备份：${fname}`);
+    if (state.activeTab === "settings") ensureTabData("settings", true).then(() => renderSettings());
+  } catch (err) {
+    toast(err.message || "下载失败");
+  }
+};
 window.restoreBackup = async (file) => {
   if (!confirm(`确定恢复到备份 ${file} 吗？（恢复前会自动再留一份当前快照）`)) return;
   await api(`/api/backups/${encodeURIComponent(file)}/restore`, { method: "POST" });
@@ -2495,8 +2548,18 @@ async function maybeAutoSyncMarket() {
     const last = Number(localStorage.getItem("wp_last_auto_sync") || "0");
     if (Date.now() - last < 5 * 60 * 1000) return;
     localStorage.setItem("wp_last_auto_sync", String(Date.now()));
-    await api("/api/market/sync", { method: "POST" });
-    await refreshAll();
+    const res = await api("/api/market/sync", { method: "POST" });
+    if (res?.indices) state.indices = res.indices;
+    const [dash, holdings, watchlist] = await Promise.all([
+      api("/api/dashboard"),
+      api("/api/holdings"),
+      api("/api/watchlist"),
+    ]);
+    state.dashboard = dash;
+    state.holdings = holdings;
+    state.watchlist = watchlist;
+    document.getElementById("topbarSub").textContent = `个人私有库 · ${dash.summary.as_of.slice(5)}`;
+    renderActiveTab();
   } catch (_) {}
 }
 
@@ -3283,7 +3346,7 @@ document.getElementById("btnSyncMarket").onclick = async () => {
     state.dashboard = dash;
     state.holdings = holdings;
     state.watchlist = watchlist;
-    document.getElementById("topbarSub").textContent = `小豆私有库 · ${dash.summary.as_of.slice(5)}`;
+    document.getElementById("topbarSub").textContent = `个人私有库 · ${dash.summary.as_of.slice(5)}`;
     renderActiveTab();
     toast(`行情已更新：持仓 ${res.sync.updated_count} 只，观察池 ${res.sync.watchlist_updated} 只`);
   } catch (err) { toast(err.message); }
