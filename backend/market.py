@@ -971,11 +971,283 @@ def _pull_etf_daily_kline(
     return pts, "东方财富"
 
 
+
+_INTRADAY_TREND_TTL = 30.0
+_INTRADAY_TREND_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+def _pull_em_intraday_trends(
+    client: httpx.Client,
+    secid: str,
+    divisor: float,
+    dec: int,
+) -> Tuple[List[Dict[str, Any]], float]:
+    url = (
+        "https://push2.eastmoney.com/api/qt/stock/trends2/get"
+        f"?secid={secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13"
+        "&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=1"
+    )
+    resp = client.get(url, headers={**HEADERS, "Referer": "https://quote.eastmoney.com/"}, timeout=6.0)
+    if resp.status_code != 200 or not resp.text.strip():
+        return [], 0.0
+    data = (resp.json() or {}).get("data") or {}
+    pre_raw = float(data.get("preClose") or 0)
+    prev_close = round(pre_raw / divisor, dec) if pre_raw > 0 else 0.0
+    trends = data.get("trends") or []
+    out: List[Dict[str, Any]] = []
+    for row in trends:
+        parts = str(row).split(",")
+        if len(parts) < 3:
+            continue
+        dt_full = parts[0].strip()  # YYYY-MM-DD HH:MM
+        try:
+            px = float(parts[2]) / divisor
+        except Exception:
+            continue
+        if dt_full and px > 0:
+            out.append({"date": dt_full, "price": round(px, dec)})
+    return out, prev_close
+
+
+def _pull_sina_inner_minline(
+    client: httpx.Client,
+    inner_sym: str,
+    divisor: float,
+    dec: int,
+) -> Tuple[List[Dict[str, Any]], float]:
+    url = (
+        "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_k=/"
+        f"InnerFuturesNewService.getMinLine?symbol={inner_sym}"
+    )
+    resp = None
+    for _ in range(2):
+        try:
+            r = client.get(url, headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"}, timeout=8.0)
+            if r.status_code == 200 and "[" in r.text:
+                resp = r
+                break
+        except Exception:
+            continue
+    if resp is None:
+        return [], 0.0
+    txt = resp.text
+    s_idx, e_idx = txt.find("["), txt.rfind("]")
+    if s_idx == -1 or e_idx <= s_idx:
+        return [], 0.0
+    arr = json.loads(txt[s_idx : e_idx + 1])
+    if not isinstance(arr, list) or not arr:
+        return [], 0.0
+    prev_close = 0.0
+    base_date = _now_cn().strftime("%Y-%m-%d")
+    if isinstance(arr[0], list) and len(arr[0]) >= 7:
+        try:
+            prev_close = round(float(arr[0][5] or 0) / divisor, dec)
+        except Exception:
+            prev_close = 0.0
+        if arr[0][6]:
+            base_date = str(arr[0][6]).strip()
+    out: List[Dict[str, Any]] = []
+    for row in arr:
+        if not isinstance(row, list) or len(row) < 2:
+            continue
+        hm = str(row[0]).strip()
+        try:
+            px = float(row[1]) / divisor
+        except Exception:
+            continue
+        if hm and px > 0:
+            out.append({"date": f"{base_date} {hm[:5]}", "price": round(px, dec)})
+    return out, prev_close
+
+
+def _pull_sina_global_minline(
+    client: httpx.Client,
+    sina_sym: str,
+    dec: int,
+) -> Tuple[List[Dict[str, Any]], float]:
+    url = (
+        "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_k=/"
+        f"GlobalFuturesService.getGlobalFuturesMinLine?symbol={sina_sym}"
+    )
+    resp = None
+    for _ in range(2):
+        try:
+            r = client.get(url, headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"}, timeout=8.0)
+            if r.status_code == 200 and "{" in r.text:
+                resp = r
+                break
+        except Exception:
+            continue
+    if resp is None:
+        return [], 0.0
+    txt = resp.text
+    s_idx, e_idx = txt.find("{"), txt.rfind("}")
+    if s_idx == -1 or e_idx <= s_idx:
+        return [], 0.0
+    obj = json.loads(txt[s_idx : e_idx + 1])
+    rows = obj.get("minLine_1d") or []
+    if not isinstance(rows, list) or not rows:
+        return [], 0.0
+    prev_close = 0.0
+    out: List[Dict[str, Any]] = []
+    for idx, row in enumerate(rows):
+        if not isinstance(row, list):
+            continue
+        if idx == 0 and len(row) >= 10:
+            try:
+                prev_close = round(float(row[1] or 0), dec)
+            except Exception:
+                prev_close = 0.0
+            dt_full = str(row[9] or "").strip()[:16] or f"{row[0]} {row[4]}"
+            try:
+                px = float(row[5] or 0)
+            except Exception:
+                continue
+        elif len(row) >= 6:
+            dt_full = str(row[5] or "").strip()[:16] or str(row[0] or "").strip()
+            try:
+                px = float(row[1] or 0)
+            except Exception:
+                continue
+        else:
+            continue
+        if dt_full and px > 0:
+            out.append({"date": dt_full, "price": round(px, dec)})
+    return out, prev_close
+
+
+def _pull_gtimg_etf_minline(
+    client: httpx.Client,
+    gtimg_code: str,
+    dec: int,
+) -> Tuple[List[Dict[str, Any]], float]:
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={gtimg_code}"
+    resp = client.get(url, headers=HEADERS, timeout=6.0)
+    if resp.status_code != 200:
+        return [], 0.0
+    node = ((resp.json() or {}).get("data") or {}).get(gtimg_code) or {}
+    d_obj = node.get("data") or {}
+    raw_date = str(d_obj.get("date") or "").strip()
+    fmt_date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}" if len(raw_date) == 8 else _now_cn().strftime("%Y-%m-%d")
+    qt_arr = ((node.get("qt") or {}).get(gtimg_code)) or []
+    prev_close = 0.0
+    if len(qt_arr) > 4:
+        try:
+            prev_close = round(float(qt_arr[4] or 0), dec)
+        except Exception:
+            prev_close = 0.0
+    rows = d_obj.get("data") or []
+    out: List[Dict[str, Any]] = []
+    for line in rows:
+        ps = str(line).split()
+        if len(ps) < 2:
+            continue
+        hhmm = ps[0].strip()
+        hm = f"{hhmm[:2]}:{hhmm[2:4]}" if len(hhmm) == 4 else hhmm
+        try:
+            px = float(ps[1])
+        except Exception:
+            continue
+        if px > 0:
+            out.append({"date": f"{fmt_date} {hm}", "price": round(px, dec)})
+    return out, prev_close
+
+
+def _fetch_asset_intraday_1d(canon_sym: str, spec: Dict[str, Any]) -> Dict[str, Any]:
+    """Fetch 1-day real-time minute-level intraday curve with a 30s in-memory cache."""
+    now_ts = time.time()
+    cached = _INTRADAY_TREND_CACHE.get(canon_sym)
+    if cached and (now_ts - cached[0] < _INTRADAY_TREND_TTL):
+        return cached[1]
+
+    pts: List[Dict[str, Any]] = []
+    prev_close = 0.0
+    used_source = spec["source"]
+    dec = int(spec["dec"])
+    kind = spec["kind"]
+
+    try:
+        with httpx.Client(follow_redirects=True) as client:
+            if kind == "metal_kline":
+                try:
+                    pts, prev_close = _pull_em_intraday_trends(
+                        client, spec["secid"], float(spec["divisor"]), dec
+                    )
+                    if pts:
+                        used_source = "东方财富(上金所)"
+                except Exception:
+                    pts = []
+                if not pts and spec.get("sina_inner"):
+                    pts, prev_close = _pull_sina_inner_minline(
+                        client, spec["sina_inner"], float(spec["divisor"]), dec
+                    )
+                    if pts:
+                        used_source = "新浪财经"
+            elif kind == "sina_gf":
+                pts, prev_close = _pull_sina_global_minline(client, spec["sina_sym"], dec)
+                if pts:
+                    used_source = "新浪财经"
+            elif kind == "etf_kline":
+                try:
+                    pts, prev_close = _pull_gtimg_etf_minline(client, spec["gtimg"], dec)
+                    if pts:
+                        used_source = "腾讯财经"
+                except Exception:
+                    pts = []
+                if not pts and spec.get("secid"):
+                    pts, prev_close = _pull_em_intraday_trends(client, spec["secid"], 1.0, dec)
+                    if pts:
+                        used_source = "东方财富"
+    except Exception:
+        pts = []
+
+    if not pts and cached:
+        return cached[1]
+
+    total_pts = len(pts)
+    if total_pts >= 2:
+        base_p = prev_close if prev_close > 0 else float(pts[0]["price"])
+        last_p = float(pts[-1]["price"])
+        chg_pct = round(((last_p - base_p) / base_p * 100.0), 2) if base_p > 0 else 0.0
+        high_p = round(max(float(p["price"]) for p in pts), dec)
+        low_p = round(min(float(p["price"]) for p in pts), dec)
+    elif total_pts == 1:
+        only_p = round(float(pts[0]["price"]), dec)
+        base_p = prev_close if prev_close > 0 else only_p
+        chg_pct = round(((only_p - base_p) / base_p * 100.0), 2) if base_p > 0 else 0.0
+        high_p, low_p = only_p, only_p
+    else:
+        chg_pct, high_p, low_p = 0.0, 0.0, 0.0
+
+    # Keep SVG crisp while strictly preserving first, last, high & low points
+    chart_pts = _downsample_trend_points(pts, target_max=240) if total_pts > 240 else pts
+
+    res = {
+        "symbol": canon_sym,
+        "name": spec["name"],
+        "unit": spec["unit"],
+        "range": "1d",
+        "is_intraday": True,
+        "prev_close": prev_close if prev_close > 0 else None,
+        "points": chart_pts,
+        "total_days": total_pts,
+        "change_pct": chg_pct,
+        "high": high_p,
+        "low": low_p,
+        "source": used_source,
+    }
+    if pts:
+        _INTRADAY_TREND_CACHE[canon_sym] = (now_ts, res)
+    return res
+
+
 def fetch_asset_trend(symbol: str, range_key: str = "1m") -> Dict[str, Any]:
-    """Fetch 1m / 3m / 1y / 5y daily K-line trend for the 6 precious metal & commodity assets with a 10-min cache."""
+    """Fetch 1d real-time intraday or 1m / 3m / 1y / 5y daily K-line trend for the 6 assets."""
     canon_sym = _resolve_trend_symbol(symbol)
     spec = _TREND_ASSET_SPECS[canon_sym]
     rk = (range_key or "1m").strip().lower()
+    if rk == "1d":
+        return _fetch_asset_intraday_1d(canon_sym, spec)
     if rk not in _TREND_RANGE_POINTS:
         rk = "1m"
 

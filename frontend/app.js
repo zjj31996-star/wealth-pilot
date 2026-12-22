@@ -442,7 +442,7 @@ function renderOverview() {
               const sign = g.change_pct > 0 ? "+" : "";
               const dec = g.price < 50 ? 3 : 2;
               const spk = renderMiniSparkSvg(getSparkPoints(g), g.change_pct, "ov_g_" + idx, 24);
-              return `<div class="index-tile gold-tile" onclick="openAssetTrendModal('${esc(g.symbol)}', '1m')">
+              return `<div class="index-tile gold-tile" onclick="openAssetTrendModal('${esc(g.symbol)}', '1d')">
                 <div class="idx-name">${esc(g.name)} <span class="muted" style="font-size:10px;">${esc(g.symbol)}</span></div>
                 <div class="idx-price num">${Number(g.price).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec })} <span class="muted" style="font-size:10px; font-weight:500;">${esc(g.unit || "")}</span></div>
                 <div class="idx-chg num ${cls}">${sign}${g.change_pct.toFixed(2)}% · ${sign}${g.change.toFixed(dec)}</div>
@@ -503,7 +503,7 @@ function renderOverview() {
                   const sign = c.change_pct > 0 ? "+" : "";
                   const dec = c.price >= 1000 ? 0 : (c.price < 10 ? 3 : 2);
                   const spk = renderMiniSparkSvg(getSparkPoints(c), c.change_pct, "ov_c_" + idx, 24);
-                  return `<div class="index-tile commodity-tile" onclick="openAssetTrendModal('${esc(c.symbol)}', '1m')">
+                  return `<div class="index-tile commodity-tile" onclick="openAssetTrendModal('${esc(c.symbol)}', '1d')">
                     <div class="idx-name">${esc(c.name)} <span class="muted" style="font-size:10px;">${esc(c.symbol)}</span></div>
                     <div class="idx-price num">${Number(c.price).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec })} <span class="muted" style="font-size:10px; font-weight:500;">${esc(c.unit || "")}</span></div>
                     <div class="idx-chg num ${cls}">${sign}${c.change_pct.toFixed(2)}% · ${sign}${Number(c.change).toFixed(dec)}</div>
@@ -2770,7 +2770,7 @@ window.studySectorFromMarket = (sectorName, code) => {
 
 
 // ---------- Precious Metals & Commodities Sparkline + Detail Trend Modal ----------
-const _TREND_RANGE_LABELS = { "1m": "近1月", "3m": "近3月", "1y": "近1年", "5y": "近5年" };
+const _TREND_RANGE_LABELS = { "1d": "今日", "1m": "近1月", "3m": "近3月", "1y": "近1年", "5y": "近5年" };
 const _TREND_META_FALLBACK = {
   "Au99.99": { name: "上海金", unit: "元/克", dec: 2 },
   "Ag": { name: "白银", unit: "元/克", dec: 3 },
@@ -2909,9 +2909,11 @@ function renderLargeTrendChartHtml(trendData, dec) {
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
 
+  const isIntraday = trendData.range === "1d" || !!trendData.is_intraday;
+  const prevClose = isIntraday && Number(trendData.prev_close) > 0 ? Number(trendData.prev_close) : null;
   const vals = pts.map((p) => Number(p.price));
-  const minV = Math.min(...vals);
-  const maxV = Math.max(...vals);
+  const minV = prevClose != null ? Math.min(...vals, prevClose) : Math.min(...vals);
+  const maxV = prevClose != null ? Math.max(...vals, prevClose) : Math.max(...vals);
   const midV = (minV + maxV) / 2;
   const span = maxV - minV;
 
@@ -2935,11 +2937,19 @@ function renderLargeTrendChartHtml(trendData, dec) {
   const yTop = padT;
   const yMid = Number((padT + plotH / 2).toFixed(1));
   const yBot = baseY;
+  const prevCloseY = prevClose != null
+    ? Number((span > 0 ? padT + (1 - (prevClose - minV) / span) * plotH : padT + plotH / 2).toFixed(1))
+    : null;
+  const fmtAxis = (dtStr) => {
+    const s = String(dtStr || "");
+    if (isIntraday) return s.length >= 16 ? s.slice(11, 16) : s;
+    return (trendData.range === "5y" || first.date.slice(0, 4) !== last.date.slice(0, 4)) ? s.slice(0, 7) : s.slice(5);
+  };
 
   return `
     <div class="trend-chart-stage" id="trendChartStage">
       <div class="trend-hover-bar">
-        <span id="trendHoverDate" class="muted">${esc(last.date)}（最新收盘）</span>
+        <span id="trendHoverDate" class="muted">${esc(isIntraday ? last.date.slice(5) + "（实时分时）" : last.date + "（最新收盘）")}</span>
         <span id="trendHoverVal" class="num" style="font-weight:700;">${fmtP(last.price)} ${esc(trendData.unit || "")}</span>
       </div>
       <svg viewBox="0 0 ${w} ${h}" class="trend-detail-svg" id="trendDetailSvg">
@@ -2956,6 +2966,7 @@ function renderLargeTrendChartHtml(trendData, dec) {
         <text x="${padL + 2}" y="${yMid - 3}" fill="var(--text-muted)" font-size="9">${fmtP(midV)}</text>
         <text x="${padL + 2}" y="${yBot - 4}" fill="var(--text-muted)" font-size="9.5">${fmtP(minV)}</text>
 
+        ${prevCloseY != null ? `<line x1="${padL}" y1="${prevCloseY}" x2="${w - padR}" y2="${prevCloseY}" stroke="var(--gold)" stroke-dasharray="4 3" stroke-width="1.1" opacity="0.85"/><text x="${w - padR - 2}" y="${Math.max(padT + 9, prevCloseY - 3)}" text-anchor="end" fill="var(--gold)" font-size="9.5">昨收 ${fmtP(prevClose)}</text>` : ""}
         <path d="${areaD}" fill="url(#${gradId})"></path>
         <polyline points="${polyPts}" fill="none" stroke="${strokeColor}" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round"></polyline>
 
@@ -2963,12 +2974,12 @@ function renderLargeTrendChartHtml(trendData, dec) {
         <circle cx="${last.x}" cy="${last.y}" r="6.5" fill="${strokeColor}" opacity="0.2"></circle>
         <circle id="trendActiveDot" cx="${last.x}" cy="${last.y}" r="3.6" fill="${strokeColor}" stroke="var(--surface)" stroke-width="1.6"></circle>
 
-        <text x="${padL}" y="${h - 7}" text-anchor="start" fill="var(--text-muted)" font-size="10">${esc(trendData.range === "5y" || first.date.slice(0, 4) !== last.date.slice(0, 4) ? first.date.slice(0, 7) : first.date.slice(5))}</text>
-        <text x="${w / 2}" y="${h - 7}" text-anchor="middle" fill="var(--text-muted)" font-size="10">${esc(trendData.range === "5y" || first.date.slice(0, 4) !== last.date.slice(0, 4) ? mid.date.slice(0, 7) : mid.date.slice(5))}</text>
-        <text x="${w - padR}" y="${h - 7}" text-anchor="end" fill="var(--text-muted)" font-size="10">${esc(trendData.range === "5y" || first.date.slice(0, 4) !== last.date.slice(0, 4) ? last.date.slice(0, 7) : last.date.slice(5))}</text>
+        <text x="${padL}" y="${h - 7}" text-anchor="start" fill="var(--text-muted)" font-size="10">${esc(fmtAxis(first.date))}</text>
+        <text x="${w / 2}" y="${h - 7}" text-anchor="middle" fill="var(--text-muted)" font-size="10">${esc(fmtAxis(mid.date))}</text>
+        <text x="${w - padR}" y="${h - 7}" text-anchor="end" fill="var(--text-muted)" font-size="10">${esc(fmtAxis(last.date))}</text>
       </svg>
       <div class="trend-source-foot muted">
-        <span>共 ${trendData.total_days || pts.length} 个交易日${trendData.range === "5y" && (trendData.total_days || pts.length) < 600 ? "（合约上市以来）" : " · 日K收盘"}</span>
+        <span>${isIntraday ? `今日实时分时 · 共 ${trendData.total_days || pts.length} 分钟` : `共 ${trendData.total_days || pts.length} 个交易日${trendData.range === "5y" && (trendData.total_days || pts.length) < 600 ? "（合约上市以来）" : " · 日K收盘"}`}</span>
         <span>数据源：${esc(trendData.source || "-")}</span>
       </div>
     </div>
@@ -2983,11 +2994,13 @@ function bindTrendChartScrub(trendData, dec) {
   const w = 360, h = 178, padL = 10, padR = 10, padT = 18, padB = 28;
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
+  const isIntraday = trendData.range === "1d" || !!trendData.is_intraday;
+  const prevClose = isIntraday && Number(trendData.prev_close) > 0 ? Number(trendData.prev_close) : null;
   const vals = pts.map((p) => Number(p.price));
-  const minV = Math.min(...vals);
-  const maxV = Math.max(...vals);
+  const minV = prevClose != null ? Math.min(...vals, prevClose) : Math.min(...vals);
+  const maxV = prevClose != null ? Math.max(...vals, prevClose) : Math.max(...vals);
   const span = maxV - minV;
-  const firstVal = vals[0];
+  const firstVal = prevClose != null ? prevClose : vals[0];
   const fmtP = (v) => Number(v).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec });
 
   const dateEl = document.getElementById("trendHoverDate");
@@ -3015,7 +3028,7 @@ function bindTrendChartScrub(trendData, dec) {
       dotEl.setAttribute("cx", x.toFixed(1));
       dotEl.setAttribute("cy", y.toFixed(1));
     }
-    if (dateEl) dateEl.textContent = `${pt.date}（较起点 ${sign}${pct.toFixed(2)}%）`;
+    if (dateEl) dateEl.textContent = isIntraday ? `${pt.date.slice(5)}（较昨收 ${sign}${pct.toFixed(2)}%）` : `${pt.date}（较起点 ${sign}${pct.toFixed(2)}%）`;
     if (valEl) valEl.textContent = `${fmtP(pt.price)} ${trendData.unit || ""}`;
   };
 
@@ -3028,7 +3041,7 @@ function bindTrendChartScrub(trendData, dec) {
       dotEl.setAttribute("cx", x.toFixed(1));
       dotEl.setAttribute("cy", y.toFixed(1));
     }
-    if (dateEl) dateEl.textContent = `${last.date}（最新收盘）`;
+    if (dateEl) dateEl.textContent = isIntraday ? `${last.date.slice(5)}（实时分时）` : `${last.date}（最新收盘）`;
     if (valEl) valEl.textContent = `${fmtP(last.price)} ${trendData.unit || ""}`;
   };
 
@@ -3039,8 +3052,8 @@ function bindTrendChartScrub(trendData, dec) {
   svg.ontouchend = resetToLatest;
 }
 
-window.openAssetTrendModal = async (symbol, range = "1m") => {
-  const rk = ["1m", "3m", "1y", "5y"].includes(range) ? range : "1m";
+window.openAssetTrendModal = async (symbol, range = "1d", forceReload = false) => {
+  const rk = ["1d", "1m", "3m", "1y", "5y"].includes(range) ? range : "1d";
   if (!state.trendCache) state.trendCache = {};
   if (!state.sparkCache) state.sparkCache = {};
   state.activeTrendQuery = `${symbol}:${rk}`;
@@ -3054,7 +3067,8 @@ window.openAssetTrendModal = async (symbol, range = "1m") => {
 
   const cacheKey = `${symbol}:${rk}`;
   const cachedEntry = state.trendCache[cacheKey];
-  const hasFreshCache = cachedEntry && (Date.now() - cachedEntry.ts < 5 * 60 * 1000);
+  const ttlMs = rk === "1d" ? 30 * 1000 : 5 * 60 * 1000;
+  const hasFreshCache = !forceReload && cachedEntry && (Date.now() - cachedEntry.ts < ttlMs);
 
   const buildShell = (trendData, isLoading, isError) => {
     const curPrice = live?.price != null
@@ -3098,13 +3112,14 @@ window.openAssetTrendModal = async (symbol, range = "1m") => {
         </div>
 
         <div class="seg-tabs" style="margin-bottom:10px;">
-          ${["1m", "3m", "1y", "5y"].map((k) => `<button type="button" class="seg-btn ${rk === k ? "active" : ""}" onclick="openAssetTrendModal('${esc(symbol)}', '${k}')">${_TREND_RANGE_LABELS[k]}</button>`).join("")}
+          ${["1d", "1m", "3m", "1y", "5y"].map((k) => `<button type="button" class="seg-btn ${rk === k ? "active" : ""}" onclick="openAssetTrendModal('${esc(symbol)}', '${k}')">${_TREND_RANGE_LABELS[k]}</button>`).join("")}
         </div>
 
         ${bodyArea}
 
-        <div style="margin-top:12px;">
-          <button type="button" class="btn btn-soft btn-full" onclick="openMarketDetail('gold')">← 返回贵金属·大宗</button>
+        <div style="display:flex; gap:8px; margin-top:12px;">
+          <button type="button" class="btn btn-soft" style="flex:1;" onclick="openMarketDetail('gold')">← 返回贵金属·大宗</button>
+          ${rk === "1d" ? `<button type="button" class="btn btn-ghost" onclick="openAssetTrendModal('${esc(symbol)}', '1d', true)">刷新分时</button>` : ""}
         </div>
       </div>
     `;
@@ -3170,7 +3185,7 @@ window.openMarketDetail = (tab = "indices") => {
             const sign = g.change_pct > 0 ? "+" : "";
             const dec = g.price < 50 ? 3 : 2;
             const spk = renderMiniSparkSvg(getSparkPoints(g), g.change_pct, "md_g_" + idx, 28);
-            return `<div class="index-tile gold-tile" onclick="openAssetTrendModal('${esc(g.symbol)}', '1m')">
+            return `<div class="index-tile gold-tile" onclick="openAssetTrendModal('${esc(g.symbol)}', '1d')">
               <div class="idx-name">${esc(g.name)} <span class="muted" style="font-size:10px;">${esc(g.symbol)}</span></div>
               <div class="idx-price num">${Number(g.price).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec })} <span class="muted" style="font-size:10px;">${esc(g.unit || "")}</span></div>
               <div class="idx-chg num ${cls}">${sign}${g.change_pct.toFixed(2)}% · ${sign}${g.change.toFixed(dec)}</div>
@@ -3190,7 +3205,7 @@ window.openMarketDetail = (tab = "indices") => {
             const sign = c.change_pct > 0 ? "+" : "";
             const dec = c.price >= 1000 ? 0 : (c.price < 10 ? 3 : 2);
             const spk = renderMiniSparkSvg(getSparkPoints(c), c.change_pct, "md_c_" + idx, 28);
-            return `<div class="index-tile commodity-tile" onclick="openAssetTrendModal('${esc(c.symbol)}', '1m')">
+            return `<div class="index-tile commodity-tile" onclick="openAssetTrendModal('${esc(c.symbol)}', '1d')">
               <div class="idx-name">${esc(c.name)} <span class="muted" style="font-size:10px;">${esc(c.symbol)}</span></div>
               <div class="idx-price num">${Number(c.price).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec })} <span class="muted" style="font-size:10px;">${esc(c.unit || "")}</span></div>
               <div class="idx-chg num ${cls}">${sign}${c.change_pct.toFixed(2)}% · ${sign}${Number(c.change).toFixed(dec)}</div>
