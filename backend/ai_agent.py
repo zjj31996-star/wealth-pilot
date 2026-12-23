@@ -38,13 +38,13 @@ from .db import (
     update_holding_meta,
     update_watchlist_item,
 )
-from .market import fetch_1y_risk_stats, lookup_quote, search_financial_news, sync_all_prices
+from .market import estimate_cn_funds_intraday_batch, fetch_1y_risk_stats, lookup_quote, search_financial_news, sync_all_prices
 
 SYSTEM_PROMPT = """你是 WealthPilot（个人理财成长仓库）的内置 AI 理财教练与数据管家。
 用户的核心目标：不买个股，聚焦国内四大类资产（现金与稳健固收 cash_fixed、宽基与稳健指数 broad_index、行业与主题基金 sector_theme、黄金避险 gold），一边学习理财知识与技巧，一边按纪律逐步加大投入。
 
 操作准则：
-1. 涉及用户持仓、账户、收益、板块占比、观察池时，必须先调用 `get_portfolio_overview` 读取真实数据，绝不凭空编造数字。
+1. 涉及用户持仓、账户、收益、板块占比、观察池时，必须先调用 `get_portfolio_overview` 读取真实数据，绝不凭空编造数字。**盘中口径铁律**：当 `summary.has_intraday_est` 为 true 时，`summary.day_profit` 仅统计了当日已出官方价/实时金价的标的，未包含尚未出净值的场外基金；汇报今日涨跌时必须优先引用全组合盘中预估 `summary.est_day_profit`（及 `est_day_profit_pct`）与单只基金的 `est_day_pct`/`est_day_pnl`，严禁把仅含黄金的 `day_profit` 误当成全组合今日全部盈亏！
 2. 当用户发来支付宝/天天基金/券商/招行交易或持仓截图，或口头让你记一笔账时：
    - 稳妥模式下优先调用 `create_transaction_drafts` 写入「待核对草稿箱」，让用户核对小数点后一键确认入账；
    - 如果用户明确说“直接帮我入账”或“直接改好持仓份额/金价”，则调用 `edit_holding` 或 `record_official_transaction`（系统会自动先做数据库快照备份）；
@@ -275,10 +275,58 @@ def _execute_tool(name: str, args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict
         )
 
     if name == "get_portfolio_overview":
+        summary = compute_portfolio_summary()
+        holdings = list_holdings()
+        try:
+            est_map = estimate_cn_funds_intraday_batch(holdings)
+        except Exception:
+            est_map = {}
+        for h in holdings:
+            code_num = "".join(ch for ch in str(h.get("code") or "") if ch.isdigit())
+            est = est_map.get(code_num)
+            if est and not h.get("price_is_today"):
+                est_pct = float(est["est_day_pct"])
+                mv = float(h.get("market_value") or 0)
+                cp = float(h.get("current_price") or 0)
+                h["est_day_pct"] = est_pct
+                h["est_day_pnl"] = round(mv * est_pct / 100.0, 2)
+                h["est_price"] = round(cp * (1.0 + est_pct / 100.0), 4) if cp > 0 else 0.0
+                h["est_source"] = est.get("est_source")
+                h["est_updated_at"] = est.get("est_updated_at")
+            else:
+                h["est_day_pct"] = None
+                h["est_day_pnl"] = None
+
+        active_h = [h for h in holdings if float(h.get("shares") or 0) > 0]
+        confirmed_cnt = sum(1 for h in active_h if h.get("price_is_today"))
+        est_items = [h for h in active_h if h.get("est_day_pnl") is not None]
+        total_mv = max(0.0, float(summary.get("total_assets") or 0.0))
+        summary["official_day_profit"] = summary.get("day_profit", 0.0)
+        summary["nav_confirmed_ratio"] = f"{confirmed_cnt}/{len(active_h)}"
+        if est_items:
+            est_total = sum(
+                float(h.get("day_pnl") or 0) if h.get("price_is_today") else float(h.get("est_day_pnl") or 0)
+                for h in active_h
+            )
+            summary["est_day_profit"] = round(est_total, 2)
+            summary["est_day_profit_pct"] = round((est_total / total_mv * 100.0), 2) if total_mv > 0 else 0.0
+            summary["has_intraday_est"] = True
+            summary["est_updated_at"] = est_items[0].get("est_updated_at")
+            summary["intraday_note"] = (
+                f"当前仅 {confirmed_cnt}/{len(active_h)} 只持仓已出今日官方价（day_profit={summary['official_day_profit']:+.2f}元）；"
+                f"其余 {len(est_items)} 只场外基金按盘中实时估值测算，全组合盘中预估今日盈亏为 {summary['est_day_profit']:+.2f}元"
+                f"（{summary['est_day_profit_pct']:+.2f}%），最终以晚间官方净值为准。"
+            )
+        else:
+            summary["est_day_profit"] = summary.get("day_profit", 0.0)
+            summary["est_day_profit_pct"] = round((float(summary.get("day_profit") or 0) / total_mv * 100.0), 2) if total_mv > 0 else 0.0
+            summary["has_intraday_est"] = False
+            summary["intraday_note"] = f"今日官方价确认进度 {confirmed_cnt}/{len(active_h)}。"
+
         res = {
-            "summary": compute_portfolio_summary(),
+            "summary": summary,
             "accounts": list_accounts(),
-            "holdings": list_holdings(),
+            "holdings": holdings,
             "watchlist": list_watchlist(),
             "dca_plans": list_dca_plans(),
             "pending_drafts": list_drafts("pending"),
