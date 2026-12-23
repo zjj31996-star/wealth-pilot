@@ -2880,12 +2880,50 @@ window.openTurnoverGuideModal = () => {
       ${liveBlock}
       <div class="indices-label" style="margin-top:12px;"><span>全市场成交额 5 档水位含义（基金/ETF 配置视角）</span></div>
       <div style="display:flex; flex-direction:column; gap:6px;">${tierHtml}</div>
-      <div style="margin-top:12px;">
-        <button type="button" class="btn btn-soft btn-full" onclick="openMarketDetail('indices')">查看全部 A股 / 美股指数</button>
+      <div style="display:flex; gap:8px; margin-top:12px;">
+        <button type="button" class="btn" style="flex:1;" onclick="askAiAboutTurnover()">✨ 结合今日量能问 AI</button>
+        <button type="button" class="btn btn-soft" onclick="openMarketDetail('indices')">全部指数</button>
       </div>
     </div>`
   );
 };
+
+window.askAiAboutTurnover = () => {
+  const d = state.indices || {};
+  const tv = d.a_share_turnover;
+  closeModal();
+  state.academySub = "chat";
+  switchTab("academy");
+  const sh = (d.cn || []).find((x) => x.symbol === "000001");
+  const sz = (d.cn || []).find((x) => x.symbol === "399001");
+  const idxTxt = [
+    sh ? `上证 ${sh.change_pct > 0 ? "+" : ""}${Number(sh.change_pct).toFixed(2)}%` : "",
+    sz ? `深证 ${sz.change_pct > 0 ? "+" : ""}${Number(sz.change_pct).toFixed(2)}%` : "",
+  ].filter(Boolean).join(" / ");
+
+  let prompt = "请结合今日大A成交量与我当前的纯基金/黄金持仓结构，用大白话分析当下量能信号与应对纪律。";
+  if (tv && tv.total_yi > 0) {
+    const estPart = tv.is_intraday && tv.est_total_yi
+      ? `，盘中进度 ${Math.round(tv.progress_pct || 0)}%，预估全天 ${fmtTurnoverYi(tv.est_total_yi)}`
+      : "（今日已收盘）";
+    prompt =
+      `今日大A实时总成交额 ${fmtTurnoverYi(tv.total_yi)}（沪 ${Math.round(tv.sh_yi)}亿 / 深 ${Math.round(tv.sz_yi)}亿 / 北 ${Math.round(tv.bj_yi)}亿${estPart}），` +
+      `当前量能水位【${tv.level_label}】，量价信号【${tv.pv_signal}】${idxTxt ? `，${idxTxt}` : ""}。` +
+      `请结合我当前的纯基金/ETF/黄金持仓结构与满7天赎回状态，用大白话分析今天这个量能释放了什么真实信号？我今天应该躺平不动，还是需要留意什么风险或低吸机会？`;
+  }
+
+  const fillBox = () => {
+    const box = document.getElementById("chatInput");
+    if (box) {
+      box.value = prompt;
+      box.focus();
+    }
+  };
+  fillBox();
+  setTimeout(fillBox, 120);
+  toast("已填入今日量能分析指令，点击发送即可调用 AI（不点不扣额度）");
+};
+
 
 // ---------- Precious Metals & Commodities Sparkline + Detail Trend Modal ----------
 const _TREND_RANGE_LABELS = { "1d": "今日", "1m": "近1月", "3m": "近3月", "1y": "近1年", "5y": "近5年" };
