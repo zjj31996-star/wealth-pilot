@@ -1,6 +1,8 @@
 import json
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -418,7 +420,7 @@ def fetch_1y_risk_stats(code: str, market: str = "auto") -> Optional[Dict[str, A
 
 
 def sync_all_prices() -> Dict[str, Any]:
-    """Refresh quotes for all holdings and watchlist items."""
+    """Refresh quotes for all holdings and watchlist items in parallel, then commit in one SQLite transaction."""
     updated_holdings: List[Dict[str, Any]] = []
     failed_holdings: List[Dict[str, Any]] = []
     updated_watchlist = 0
@@ -428,60 +430,91 @@ def sync_all_prices() -> Dict[str, Any]:
         h_rows = conn.execute("SELECT id, code, name, market, category, unit_label FROM holdings").fetchall()
         w_rows = conn.execute("SELECT id, code, name, market, category FROM watchlist WHERE code != ''").fetchall()
 
-    with httpx.Client(follow_redirects=True) as client:
-        gold_cache: Optional[Dict[str, Any]] = None
-        gold_checked = False
+    all_rows = list(h_rows) + list(w_rows)
+    need_gold = any(
+        _is_auto_gold_item(r["code"], r["market"], r["category"], r["unit_label"] if "unit_label" in r.keys() else "")
+        for r in all_rows
+    )
+    all_fund_codes = list({
+        re.sub(r"\D", "", r["code"] or "")
+        for r in all_rows
+        if r["market"] == "cn_fund" and not _is_auto_gold_item(r["code"], r["market"], r["category"])
+    } - {""})
+    all_etf_codes = list({
+        r["code"]
+        for r in all_rows
+        if r["market"] not in ("cn_fund", "manual") and not _is_auto_gold_item(r["code"], r["market"], r["category"], r["unit_label"] if "unit_label" in r.keys() else "")
+    })
 
-        def _get_gold() -> Optional[Dict[str, Any]]:
-            nonlocal gold_cache, gold_checked
-            if not gold_checked:
-                gold_cache = fetch_cn_gold_quote(client)
-                gold_checked = True
-            return gold_cache
+    def _task_gold() -> Optional[Dict[str, Any]]:
+        if not need_gold:
+            return None
+        with httpx.Client(follow_redirects=True) as c:
+            return fetch_cn_gold_quote(c)
 
-        # Pre-fetch all cn_fund quotes in one fast batch (Eastmoney mobile + Sina)
-        all_fund_codes = [
-            r["code"] for r in list(h_rows) + list(w_rows)
-            if r["market"] == "cn_fund" and not _is_auto_gold_item(r["code"], r["market"], r["category"])
-        ]
-        fund_batch = fetch_cn_fund_quotes_batch(all_fund_codes, client)
+    def _task_funds() -> Dict[str, Dict[str, Any]]:
+        if not all_fund_codes:
+            return {}
+        with httpx.Client(follow_redirects=True) as c:
+            batch = fetch_cn_fund_quotes_batch(all_fund_codes, c)
+            # Fetch any missed fund individually in parallel
+            missed = [code for code in all_fund_codes if code not in batch]
+            for code in missed:
+                q = fetch_cn_fund_quote(code, c)
+                if q:
+                    batch[code] = q
+            return batch
 
-        def _get_fund(code: str) -> Optional[Dict[str, Any]]:
-            clean = re.sub(r"\D", "", code or "")
-            if clean in fund_batch:
-                return fund_batch[clean]
-            return fetch_cn_fund_quote(code, client)
+    def _task_etf(code: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+        with httpx.Client(follow_redirects=True) as c:
+            return code, fetch_cn_etf_quote(code, c)
 
-        h_quotes: List[Tuple[int, Dict[str, Any]]] = []
-        for r in h_rows:
-            if _is_auto_gold_item(r["code"], r["market"], r["category"], r["unit_label"]):
-                gq = _get_gold()
-                if gq:
-                    h_quotes.append((r["id"], {**gq, "code": r["code"], "name": r["name"]}))
-                else:
-                    failed_holdings.append({"id": r["id"], "code": r["code"], "name": r["name"]})
-                continue
-            if r["market"] == "manual":
-                skipped_manual += 1
-                continue
-            q = _get_fund(r["code"]) if r["market"] == "cn_fund" else fetch_cn_etf_quote(r["code"], client)
-            if q:
-                h_quotes.append((r["id"], q))
+    etf_map: Dict[str, Dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        f_gold = pool.submit(_task_gold)
+        f_funds = pool.submit(_task_funds)
+        f_etfs = [pool.submit(_task_etf, code) for code in all_etf_codes]
+        gold_quote = f_gold.result()
+        fund_batch = f_funds.result()
+        for fe in f_etfs:
+            c_key, q_val = fe.result()
+            if q_val:
+                etf_map[c_key] = q_val
+
+    h_quotes: List[Tuple[int, Dict[str, Any]]] = []
+    for r in h_rows:
+        if _is_auto_gold_item(r["code"], r["market"], r["category"], r["unit_label"]):
+            if gold_quote:
+                h_quotes.append((r["id"], {**gold_quote, "code": r["code"], "name": r["name"]}))
             else:
                 failed_holdings.append({"id": r["id"], "code": r["code"], "name": r["name"]})
+            continue
+        if r["market"] == "manual":
+            skipped_manual += 1
+            continue
+        if r["market"] == "cn_fund":
+            q = fund_batch.get(re.sub(r"\D", "", r["code"] or ""))
+        else:
+            q = etf_map.get(r["code"])
+        if q:
+            h_quotes.append((r["id"], q))
+        else:
+            failed_holdings.append({"id": r["id"], "code": r["code"], "name": r["name"]})
 
-        w_quotes: List[Tuple[int, Dict[str, Any]]] = []
-        for r in w_rows:
-            if _is_auto_gold_item(r["code"], r["market"], r["category"]):
-                gq = _get_gold()
-                if gq:
-                    w_quotes.append((r["id"], gq))
-                continue
-            if r["market"] == "manual":
-                continue
-            q = _get_fund(r["code"]) if r["market"] == "cn_fund" else fetch_cn_etf_quote(r["code"], client)
-            if q:
-                w_quotes.append((r["id"], q))
+    w_quotes: List[Tuple[int, Dict[str, Any]]] = []
+    for r in w_rows:
+        if _is_auto_gold_item(r["code"], r["market"], r["category"]):
+            if gold_quote:
+                w_quotes.append((r["id"], gold_quote))
+            continue
+        if r["market"] == "manual":
+            continue
+        if r["market"] == "cn_fund":
+            q = fund_batch.get(re.sub(r"\D", "", r["code"] or ""))
+        else:
+            q = etf_map.get(r["code"])
+        if q:
+            w_quotes.append((r["id"], q))
 
     now_cn_str = _now_cn().strftime("%Y-%m-%d %H:%M:%S")
     with get_conn() as conn:
@@ -1478,21 +1511,258 @@ def _fetch_commodities(client: httpx.Client, parsed_gtimg: Dict[str, Dict[str, A
     return out
 
 
-def fetch_market_indices(force: bool = False) -> Dict[str, Any]:
-    """Fetch A-share indices, US indices, and sector movements with a 60s cache."""
-    now_ts = time.time()
-    cached = _INDEX_CACHE.get("data")
-    if not force and cached and (now_ts - float(_INDEX_CACHE.get("ts") or 0.0) < 60.0):
-        return cached
 
+_EM_BOARDS_CACHE: Dict[str, Any] = {"ts": 0.0, "up": [], "down": []}
+_INDEX_REFRESH_LOCK = threading.Lock()
+_INDEX_REFRESHING = False
+
+
+def _calc_a_share_progress(raw_time_str: str) -> Tuple[bool, float]:
+    """Return (is_intraday, volume_weighted_progress_0_to_1) from gtimg YYYYMMDDHHMMSS timestamp."""
+    s = (raw_time_str or "").strip()
+    if len(s) >= 12 and s[:12].isdigit():
+        hh = int(s[8:10])
+        mm = int(s[10:12])
+    else:
+        now = _now_cn()
+        hh, mm = now.hour, now.minute
+    hm = hh * 60 + mm
+    # Market closed or before open
+    if hm < 9 * 60 + 30 or hm >= 14 * 60 + 58:
+        return False, 1.0
+    # U-shaped A-share intraday turnover curve:
+    # 09:30-10:00 (30m) = 22%, 10:00-11:30 (90m) = 33%, 13:00-14:30 (90m) = 27%, 14:30-15:00 (30m) = 18%
+    if hm < 10 * 60:
+        prog = ((hm - (9 * 60 + 30)) / 30.0) * 0.22
+    elif hm <= 11 * 60 + 30:
+        prog = 0.22 + ((hm - 10 * 60) / 90.0) * 0.33
+    elif hm < 13 * 60:
+        prog = 0.55  # Noon break
+    elif hm < 14 * 60 + 30:
+        prog = 0.55 + ((hm - 13 * 60) / 90.0) * 0.27
+    else:
+        prog = 0.82 + ((hm - (14 * 60 + 30)) / 30.0) * 0.18
+    return True, max(0.0, min(1.0, prog))
+
+
+def _build_a_share_turnover(
+    parsed_gtimg: Dict[str, Dict[str, Any]],
+    raw_meta: Dict[str, Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Compute real-time A-share market turnover (SH + SZ + BJ) and objective regime interpretation."""
+    sh_wan = float((raw_meta.get("v_sh000001") or {}).get("amt_wan") or 0.0)
+    sz_wan = float((raw_meta.get("v_sz399001") or {}).get("amt_wan") or 0.0)
+    bj_wan = float((raw_meta.get("v_bj899050") or {}).get("amt_wan") or 0.0)
+    if sh_wan <= 0 and sz_wan <= 0:
+        return None
+
+    sh_yi = round(sh_wan / 10000.0, 2)
+    sz_yi = round(sz_wan / 10000.0, 2)
+    bj_yi = round(bj_wan / 10000.0, 2)
+    hs_yi = round(sh_yi + sz_yi, 2)
+    total_yi = round(hs_yi + bj_yi, 2)
+
+    raw_ts = (raw_meta.get("v_sh000001") or {}).get("raw_ts") or (raw_meta.get("v_sz399001") or {}).get("raw_ts") or ""
+    updated_at = (parsed_gtimg.get("v_sh000001") or {}).get("updated_at") or _now_cn().strftime("%m-%d %H:%M")
+    is_intraday, progress = _calc_a_share_progress(raw_ts)
+    est_total_yi: Optional[float] = None
+    if is_intraday:
+        if progress >= 0.04:
+            est_total_yi = round(total_yi / progress, 0)
+    else:
+        est_total_yi = total_yi
+
+    ref_yi = est_total_yi if (est_total_yi is not None and est_total_yi > 0) else total_yi
+    ref_trillion = ref_yi / 10000.0
+
+    if ref_trillion < 0.8:
+        level_key = "ice"
+        level_label = "极度地量"
+        tone = "muted"
+        meaning = "场外增量枯竭、交投冷清，通常出现在阶段磨底观望期。"
+        action_hint = "热点难以持续，切忌追高题材；适合按既定纪律耐心定投宽基。"
+    elif ref_trillion < 1.2:
+        level_key = "shrink"
+        level_label = "存量博弈"
+        tone = "down"
+        meaning = "存量资金在少数板块间快速轮动（如防守红利或单一题材）。"
+        action_hint = "盘中脉冲易「一日游」，不追拉升，保持底仓与仓位纪律。"
+    elif ref_trillion < 1.8:
+        level_key = "healthy"
+        level_label = "温和放量"
+        tone = "primary"
+        meaning = "流动性充裕且情绪理性，主线板块与成长宽基具备持续承接力。"
+        action_hint = "最健康的市场环境，适合按计划持有或逢回调分批布局。"
+    elif ref_trillion < 2.5:
+        level_key = "active"
+        level_label = "放量活跃"
+        tone = "warn"
+        meaning = "场外增量资金明显入场，赚钱效应扩散但日内振幅同步放大。"
+        action_hint = "稳住核心底仓少折腾，同时留意单一高弹性赛道是否触及风控上限。"
+    else:
+        level_key = "overheat"
+        level_label = "天量亢奋"
+        tone = "up"
+        meaning = "短线情绪高度拥挤、换手剧烈，历史上常伴随剧烈宽幅震荡。"
+        action_hint = "严禁情绪上头盲目追高加仓，优先检查止盈纪律与仓位平衡。"
+
+    sh_pct = float((parsed_gtimg.get("v_sh000001") or {}).get("change_pct") or 0.0)
+    sz_pct = float((parsed_gtimg.get("v_sz399001") or {}).get("change_pct") or 0.0)
+    avg_pct = (sh_pct + sz_pct) / 2.0
+
+    if avg_pct >= 0.3:
+        if ref_trillion >= 1.2:
+            pv_signal = "放量上行 · 资金主动做多"
+        elif ref_trillion < 1.0:
+            pv_signal = "缩量反弹 · 谨防冲高回落"
+        else:
+            pv_signal = "温和反弹 · 留意量能续力"
+    elif avg_pct <= -0.3:
+        if ref_trillion >= 1.5:
+            pv_signal = "放量下挫 · 抛压集中释放，勿急接飞刀"
+        elif ref_trillion < 1.2:
+            pv_signal = "缩量回调 · 抛压有限，勿恐慌割肉"
+        else:
+            pv_signal = "温和回调 · 正常消化浮筹"
+    else:
+        if ref_trillion >= 1.5:
+            pv_signal = "放量震荡 · 筹码充分换手/高低切换"
+        else:
+            pv_signal = "缩量震荡 · 市场观望等待方向"
+
+    return {
+        "total_yi": total_yi,
+        "hs_yi": hs_yi,
+        "sh_yi": sh_yi,
+        "sz_yi": sz_yi,
+        "bj_yi": bj_yi,
+        "est_total_yi": est_total_yi,
+        "is_intraday": is_intraday,
+        "progress_pct": round(progress * 100.0, 1),
+        "level_key": level_key,
+        "level_label": level_label,
+        "tone": tone,
+        "pv_signal": pv_signal,
+        "meaning": meaning,
+        "action_hint": action_hint,
+        "updated_at": updated_at,
+    }
+
+
+def _fetch_sina_metals_and_commodities_batch(
+    parsed_gtimg: Dict[str, Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Fetch Shanghai Gold/Silver/Platinum + Brent/LME Copper in ONE Sina HTTP call (~150ms)."""
+    all_vars = [s[0] for s in _METAL_SPECS] + [s[0] for s in _COMMODITY_SINA_SPECS]
+    by_var: Dict[str, Dict[str, Any]] = {}
+    try:
+        with httpx.Client(follow_redirects=True) as client:
+            resp = client.get(
+                "https://hq.sinajs.cn/list=" + ",".join(all_vars),
+                headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"},
+                timeout=5.0,
+            )
+            if resp.status_code == 200:
+                for line in resp.text.strip().splitlines():
+                    m_var = re.match(r'var\s+hq_str_(\w+)\s*="([^"]*)"', line.strip())
+                    if not m_var:
+                        continue
+                    vname, raw = m_var.group(1), m_var.group(2)
+                    if not raw:
+                        continue
+                    parts = raw.split(",")
+                    cur = float(parts[0] or 0) if len(parts) > 0 else 0.0
+                    prev = float(parts[7] or 0) if len(parts) > 7 and parts[7] else cur
+                    if cur > 0:
+                        dt_txt = ""
+                        if len(parts) >= 13 and parts[12] and parts[6]:
+                            dt_txt = f"{parts[12].strip()[5:]} {parts[6].strip()[:5]}"
+                        by_var[vname] = {"cur": cur, "prev": prev if prev > 0 else cur, "updated_at": dt_txt}
+    except Exception:
+        pass
+
+    gold_out: List[Dict[str, Any]] = []
+    for sina_key, _em_secid, sym, label, divisor, dec in _METAL_SPECS:
+        item = by_var.get(sina_key)
+        if not item:
+            continue
+        cur_p = round(item["cur"] / divisor, dec)
+        prev_p = round(item["prev"] / divisor, dec)
+        chg = round(cur_p - prev_p, dec)
+        pct = round(((cur_p - prev_p) / prev_p * 100.0), 2) if prev_p > 0 else 0.0
+        gold_out.append({
+            "symbol": sym,
+            "name": label,
+            "unit": "元/克",
+            "price": cur_p,
+            "prev_price": prev_p,
+            "change": chg,
+            "change_pct": pct,
+            "updated_at": item["updated_at"] or _now_cn().strftime("%m-%d %H:%M"),
+            "spark": _get_cached_spark(sym),
+        })
+
+    comm_out: List[Dict[str, Any]] = []
+    for sina_key, sym, label, unit, dec in _COMMODITY_SINA_SPECS:
+        item = by_var.get(sina_key)
+        if not item:
+            continue
+        cur_p = round(item["cur"], dec)
+        prev_p = round(item["prev"], dec)
+        chg = round(cur_p - prev_p, dec)
+        pct = round(((cur_p - prev_p) / prev_p * 100.0), 2) if prev_p > 0 else 0.0
+        comm_out.append({
+            "symbol": sym,
+            "name": label,
+            "unit": unit,
+            "price": cur_p,
+            "prev_price": prev_p,
+            "change": chg,
+            "change_pct": pct,
+            "updated_at": item["updated_at"] or _now_cn().strftime("%m-%d %H:%M"),
+            "spark": _get_cached_spark(sym),
+        })
+
+    meal = parsed_gtimg.get("v_sz159985")
+    if meal:
+        comm_out.append({
+            "symbol": "159985",
+            "name": "豆粕ETF",
+            "unit": "元",
+            "price": meal["price"],
+            "change": meal["change"],
+            "change_pct": meal["change_pct"],
+            "updated_at": meal["updated_at"] or _now_cn().strftime("%m-%d %H:%M"),
+            "spark": _get_cached_spark("159985"),
+        })
+    return gold_out, comm_out
+
+
+def _fetch_em_boards_cached() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """5-min cached Eastmoney industry board fetch with short 1.8s timeout so overseas blips never slow down page load."""
+    now_ts = time.time()
+    if now_ts - float(_EM_BOARDS_CACHE.get("ts") or 0.0) < 300.0:
+        return _EM_BOARDS_CACHE.get("up") or [], _EM_BOARDS_CACHE.get("down") or []
+    try:
+        with httpx.Client(follow_redirects=True, timeout=1.8) as client:
+            bu, bd = _fetch_em_industry_boards(client)
+            _EM_BOARDS_CACHE["ts"] = now_ts
+            if bu or bd:
+                _EM_BOARDS_CACHE["up"] = bu
+                _EM_BOARDS_CACHE["down"] = bd
+            return _EM_BOARDS_CACHE.get("up") or [], _EM_BOARDS_CACHE.get("down") or []
+    except Exception:
+        _EM_BOARDS_CACHE["ts"] = now_ts  # Cool down 5 min on failure so we don't stall every load
+        return _EM_BOARDS_CACHE.get("up") or [], _EM_BOARDS_CACHE.get("down") or []
+
+
+def _fetch_market_indices_live() -> Dict[str, Any]:
+    """Perform parallel live fetch of A-share indices/turnover, US indices, sectors, metals & commodities."""
     cn_list: List[Dict[str, Any]] = []
     us_list: List[Dict[str, Any]] = []
-    gold_list: List[Dict[str, Any]] = []
-    commodities: List[Dict[str, Any]] = []
     sectors: List[Dict[str, Any]] = []
     parsed_gtimg: Dict[str, Dict[str, Any]] = {}
-    boards_up: List[Dict[str, Any]] = []
-    boards_down: List[Dict[str, Any]] = []
+    raw_meta: Dict[str, Dict[str, Any]] = {}
     source = "腾讯财经"
 
     sector_gtimg_codes: List[str] = []
@@ -1509,125 +1779,179 @@ def fetch_market_indices(force: bool = False) -> Dict[str, Any]:
         + ",".join(sector_gtimg_codes)
     )
 
-    with httpx.Client(follow_redirects=True) as client:
-        # 1. Primary: Tencent batch quote (single request for all indices + sector ETFs)
+    def _pull_gtimg() -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+        p_out: Dict[str, Dict[str, Any]] = {}
+        m_out: Dict[str, Dict[str, Any]] = {}
         try:
-            url = f"https://qt.gtimg.cn/q={all_gtimg}"
-            resp = client.get(url, headers=HEADERS, timeout=8.0)
-            if resp.status_code == 200:
-                text = resp.content.decode("gbk", errors="ignore")
-                parsed: Dict[str, Dict[str, Any]] = parsed_gtimg
-                for line in text.strip().splitlines():
-                    key = line.split("=", 1)[0].strip()
-                    m = re.search(r'="([^"]+)"', line)
-                    if not m:
-                        continue
-                    parts = m.group(1).split("~")
-                    if len(parts) < 33:
-                        continue
-                    price = float(parts[3] or 0)
-                    if price <= 0:
-                        continue
-                    chg = float(parts[31] or 0)
-                    pct = float(parts[32] or 0)
-                    parsed[key] = {
-                        "price": round(price, 3 if price < 10 else 2),
-                        "change": round(chg, 3 if price < 10 else 2),
-                        "change_pct": round(pct, 2),
-                        "updated_at": _fmt_gtimg_time(parts[30]),
-                    }
-                for key, sym, label in _CN_INDEX_SPECS:
-                    if key in parsed:
-                        cn_list.append({"symbol": sym, "name": label, **parsed[key]})
-                for key, sym, label in _US_INDEX_SPECS:
-                    if key in parsed:
-                        us_list.append({"symbol": sym, "name": label, **parsed[key]})
-                for spec in _SECTOR_ETF_SPECS:
-                    key = f"v_{spec['gtimg']}"
-                    if key not in parsed:
-                        continue
-                    sub_items: List[Dict[str, Any]] = []
-                    for sub_gtimg, sub_sym, sub_name, sub_etf in spec.get("sub_sectors", []):
-                        sub_key = f"v_{sub_gtimg}"
-                        if sub_key in parsed:
-                            sub_items.append({
-                                "symbol": sub_sym,
-                                "name": sub_name,
-                                "etf_name": sub_etf,
-                                **parsed[sub_key],
-                            })
-                    sub_items.sort(key=lambda x: x["change_pct"], reverse=True)
-                    item = {
-                        "symbol": spec["symbol"],
-                        "name": spec["name"],
-                        "etf_name": spec["etf_name"],
-                        **parsed[key],
-                        "sub_sectors": sub_items,
-                    }
-                    if sub_items:
-                        top_sub = sub_items[0]
-                        if top_sub["symbol"] != spec["symbol"] and top_sub["change_pct"] > item["change_pct"] + 0.3:
-                            item["lead_sub"] = {
-                                "name": top_sub["name"],
-                                "symbol": top_sub["symbol"],
-                                "change_pct": top_sub["change_pct"],
-                            }
-                    sectors.append(item)
+            with httpx.Client(follow_redirects=True) as client:
+                resp = client.get(f"https://qt.gtimg.cn/q={all_gtimg}", headers=HEADERS, timeout=6.0)
+                if resp.status_code == 200:
+                    text = resp.content.decode("gbk", errors="ignore")
+                    for line in text.strip().splitlines():
+                        key = line.split("=", 1)[0].strip()
+                        m = re.search(r'="([^"]+)"', line)
+                        if not m:
+                            continue
+                        parts = m.group(1).split("~")
+                        if len(parts) < 33:
+                            continue
+                        price = float(parts[3] or 0)
+                        if price <= 0:
+                            continue
+                        chg = float(parts[31] or 0)
+                        pct = float(parts[32] or 0)
+                        p_out[key] = {
+                            "price": round(price, 3 if price < 10 else 2),
+                            "change": round(chg, 3 if price < 10 else 2),
+                            "change_pct": round(pct, 2),
+                            "updated_at": _fmt_gtimg_time(parts[30]),
+                        }
+                        if key in ("v_sh000001", "v_sz399001", "v_bj899050"):
+                            amt_wan = 0.0
+                            if len(parts) > 37 and parts[37]:
+                                try:
+                                    amt_wan = float(parts[37])
+                                except Exception:
+                                    amt_wan = 0.0
+                            m_out[key] = {"amt_wan": amt_wan, "raw_ts": parts[30] if len(parts) > 30 else ""}
         except Exception:
             pass
+        return p_out, m_out
 
-        # 2. Fallback for core indices if Tencent failed
-        if not cn_list or not us_list:
-            try:
-                source = "东方财富"
-                em_url = (
-                    "https://push2.eastmoney.com/api/qt/ulist.np/get"
-                    "?fltt=2&secids=1.000001,0.399001,0.399006,1.000300,1.000688,1.000698,100.SPX,100.NDX,100.DJIA"
-                    "&fields=f12,f14,f2,f3,f4"
+    def _pull_sina_raw() -> Dict[str, Dict[str, Any]]:
+        all_vars = [s[0] for s in _METAL_SPECS] + [s[0] for s in _COMMODITY_SINA_SPECS]
+        by_var: Dict[str, Dict[str, Any]] = {}
+        try:
+            with httpx.Client(follow_redirects=True) as client:
+                resp = client.get(
+                    "https://hq.sinajs.cn/list=" + ",".join(all_vars),
+                    headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"},
+                    timeout=5.0,
                 )
-                resp = client.get(em_url, headers={**HEADERS, "Referer": "https://quote.eastmoney.com/"}, timeout=8.0)
                 if resp.status_code == 200:
-                    diff = ((resp.json() or {}).get("data") or {}).get("diff") or []
-                    by_code = {str(item.get("f12")): item for item in diff}
-                    if not cn_list:
-                        for sym, label in [
-                            ("000001", "上证指数"), ("399001", "深证成指"), ("399006", "创业板指"),
-                            ("000300", "沪深300"), ("000688", "科创50"), ("000698", "科创100"),
-                        ]:
-                            it = by_code.get(sym)
-                            if it and float(it.get("f2") or 0) > 0:
-                                cn_list.append({
-                                    "symbol": sym,
-                                    "name": label,
-                                    "price": round(float(it["f2"]), 2),
-                                    "change": round(float(it.get("f4") or 0), 2),
-                                    "change_pct": round(float(it.get("f3") or 0), 2),
-                                    "updated_at": _now_cn().strftime("%m-%d %H:%M"),
-                                })
-                    if not us_list:
-                        for em_sym, sym, label in [("SPX", "INX", "标普500"), ("NDX", "IXIC", "纳斯达克"), ("DJIA", "DJI", "道琼斯")]:
-                            it = by_code.get(em_sym)
-                            if it and float(it.get("f2") or 0) > 0:
-                                us_list.append({
-                                    "symbol": sym,
-                                    "name": label,
-                                    "price": round(float(it["f2"]), 2),
-                                    "change": round(float(it.get("f4") or 0), 2),
-                                    "change_pct": round(float(it.get("f3") or 0), 2),
-                                    "updated_at": _now_cn().strftime("%m-%d %H:%M"),
-                                })
-            except Exception:
-                pass
+                    for line in resp.text.strip().splitlines():
+                        m_var = re.match(r'var\s+hq_str_(\w+)\s*="([^"]*)"', line.strip())
+                        if not m_var:
+                            continue
+                        vname, raw = m_var.group(1), m_var.group(2)
+                        if not raw:
+                            continue
+                        parts = raw.split(",")
+                        cur = float(parts[0] or 0) if len(parts) > 0 else 0.0
+                        prev = float(parts[7] or 0) if len(parts) > 7 and parts[7] else cur
+                        if cur > 0:
+                            dt_txt = ""
+                            if len(parts) >= 13 and parts[12] and parts[6]:
+                                dt_txt = f"{parts[12].strip()[5:]} {parts[6].strip()[:5]}"
+                            by_var[vname] = {"cur": cur, "prev": prev if prev > 0 else cur, "updated_at": dt_txt}
+        except Exception:
+            pass
+        return by_var
 
-        # 3. Real-time Domestic Precious Metals (RMB/gram): Shanghai Gold, Silver, Platinum
-        gold_list = _fetch_domestic_metals(client)
+    # Run all 3 upstream sources in parallel!
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_gtimg = pool.submit(_pull_gtimg)
+        f_sina = pool.submit(_pull_sina_raw)
+        f_boards = pool.submit(_fetch_em_boards_cached)
+        parsed_gtimg, raw_meta = f_gtimg.result()
+        sina_by_var = f_sina.result()
+        boards_up, boards_down = f_boards.result()
 
-        # 3b. Commodities & Inflation strip: Brent Crude, LME Copper, Soybean Meal ETF (159985)
-        commodities = _fetch_commodities(client, parsed_gtimg)
+    for key, sym, label in _CN_INDEX_SPECS:
+        if key in parsed_gtimg:
+            cn_list.append({"symbol": sym, "name": label, **parsed_gtimg[key]})
+    for key, sym, label in _US_INDEX_SPECS:
+        if key in parsed_gtimg:
+            us_list.append({"symbol": sym, "name": label, **parsed_gtimg[key]})
+    for spec in _SECTOR_ETF_SPECS:
+        key = f"v_{spec['gtimg']}"
+        if key not in parsed_gtimg:
+            continue
+        sub_items: List[Dict[str, Any]] = []
+        for sub_gtimg, sub_sym, sub_name, sub_etf in spec.get("sub_sectors", []):
+            sub_key = f"v_{sub_gtimg}"
+            if sub_key in parsed_gtimg:
+                sub_items.append({
+                    "symbol": sub_sym,
+                    "name": sub_name,
+                    "etf_name": sub_etf,
+                    **parsed_gtimg[sub_key],
+                })
+        sub_items.sort(key=lambda x: x["change_pct"], reverse=True)
+        item = {
+            "symbol": spec["symbol"],
+            "name": spec["name"],
+            "etf_name": spec["etf_name"],
+            **parsed_gtimg[key],
+            "sub_sectors": sub_items,
+        }
+        if sub_items:
+            top_sub = sub_items[0]
+            if top_sub["symbol"] != spec["symbol"] and top_sub["change_pct"] > item["change_pct"] + 0.3:
+                item["lead_sub"] = {
+                    "name": top_sub["name"],
+                    "symbol": top_sub["symbol"],
+                    "change_pct": top_sub["change_pct"],
+                }
+        sectors.append(item)
 
-        # 4. A-share industry board leaders & laggards
-        boards_up, boards_down = _fetch_em_industry_boards(client)
+    # Assemble precious metals & commodities from the single Sina batch + gtimg 159985
+    gold_list: List[Dict[str, Any]] = []
+    for sina_key, _em_secid, sym, label, divisor, dec in _METAL_SPECS:
+        it = sina_by_var.get(sina_key)
+        if not it:
+            continue
+        cur_p = round(it["cur"] / divisor, dec)
+        prev_p = round(it["prev"] / divisor, dec)
+        chg = round(cur_p - prev_p, dec)
+        pct = round(((cur_p - prev_p) / prev_p * 100.0), 2) if prev_p > 0 else 0.0
+        gold_list.append({
+            "symbol": sym,
+            "name": label,
+            "unit": "元/克",
+            "price": cur_p,
+            "prev_price": prev_p,
+            "change": chg,
+            "change_pct": pct,
+            "updated_at": it["updated_at"] or _now_cn().strftime("%m-%d %H:%M"),
+            "spark": _get_cached_spark(sym),
+        })
 
+    commodities: List[Dict[str, Any]] = []
+    for sina_key, sym, label, unit, dec in _COMMODITY_SINA_SPECS:
+        it = sina_by_var.get(sina_key)
+        if not it:
+            continue
+        cur_p = round(it["cur"], dec)
+        prev_p = round(it["prev"], dec)
+        chg = round(cur_p - prev_p, dec)
+        pct = round(((cur_p - prev_p) / prev_p * 100.0), 2) if prev_p > 0 else 0.0
+        commodities.append({
+            "symbol": sym,
+            "name": label,
+            "unit": unit,
+            "price": cur_p,
+            "prev_price": prev_p,
+            "change": chg,
+            "change_pct": pct,
+            "updated_at": it["updated_at"] or _now_cn().strftime("%m-%d %H:%M"),
+            "spark": _get_cached_spark(sym),
+        })
+
+    meal = parsed_gtimg.get("v_sz159985")
+    if meal:
+        commodities.append({
+            "symbol": "159985",
+            "name": "豆粕ETF",
+            "unit": "元",
+            "price": meal["price"],
+            "change": meal["change"],
+            "change_pct": meal["change_pct"],
+            "updated_at": meal["updated_at"] or _now_cn().strftime("%m-%d %H:%M"),
+            "spark": _get_cached_spark("159985"),
+        })
+
+    a_share_turnover = _build_a_share_turnover(parsed_gtimg, raw_meta)
     sectors.sort(key=lambda x: x["change_pct"], reverse=True)
 
     res = {
@@ -1635,6 +1959,7 @@ def fetch_market_indices(force: bool = False) -> Dict[str, Any]:
         "us": us_list,
         "gold": gold_list,
         "commodities": commodities,
+        "a_share_turnover": a_share_turnover,
         "sectors": sectors,
         "boards_up": boards_up,
         "boards_down": boards_down,
@@ -1642,9 +1967,39 @@ def fetch_market_indices(force: bool = False) -> Dict[str, Any]:
         "source": source,
     }
     if cn_list or us_list:
-        _INDEX_CACHE["ts"] = now_ts
+        _INDEX_CACHE["ts"] = time.time()
         _INDEX_CACHE["data"] = res
     return res
+
+
+def _bg_refresh_indices() -> None:
+    global _INDEX_REFRESHING
+    try:
+        _fetch_market_indices_live()
+    except Exception:
+        pass
+    finally:
+        with _INDEX_REFRESH_LOCK:
+            _INDEX_REFRESHING = False
+
+
+def fetch_market_indices(force: bool = False) -> Dict[str, Any]:
+    """Fetch A-share indices/turnover, US indices, metals, commodities & sectors with 60s TTL + stale-while-revalidate."""
+    global _INDEX_REFRESHING
+    now_ts = time.time()
+    cached = _INDEX_CACHE.get("data")
+    age = now_ts - float(_INDEX_CACHE.get("ts") or 0.0)
+    if not force and cached:
+        if age < 60.0:
+            return cached
+        # Stale-while-revalidate: return cached instantly (<1ms) if <15min old and refresh in background!
+        if age < 900.0:
+            with _INDEX_REFRESH_LOCK:
+                if not _INDEX_REFRESHING:
+                    _INDEX_REFRESHING = True
+                    threading.Thread(target=_bg_refresh_indices, daemon=True).start()
+            return cached
+    return _fetch_market_indices_live()
 
 
 def search_financial_news(query: str, limit: int = 6) -> Dict[str, Any]:

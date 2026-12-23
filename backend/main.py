@@ -4,9 +4,10 @@ import json
 import re
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -515,11 +516,40 @@ def get_dashboard() -> Dict[str, Any]:
     return {"summary": summary, "settings": get_all_settings_public()}
 
 
-@app.get("/api/bootstrap", dependencies=[Depends(require_auth)])
-def get_bootstrap(full: bool = False) -> Dict[str, Any]:
-    """Single-roundtrip initial payload to eliminate first-screen request fan-out."""
+def _build_dashboard_and_holdings() -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     summary = compute_portfolio_summary()
     enriched = _enrich_holdings_intraday(list_holdings())
+    est_items = [h for h in enriched if h.get("est_day_pnl") is not None]
+    if est_items:
+        est_total = sum(
+            float(h["day_pnl"] or 0) if h.get("price_is_today") else float(h["est_day_pnl"] or 0)
+            for h in enriched
+            if h.get("shares", 0) > 0
+        )
+        summary["est_day_profit"] = round(est_total, 2)
+        summary["has_intraday_est"] = True
+        summary["est_updated_at"] = est_items[0].get("est_updated_at")
+    else:
+        summary["est_day_profit"] = summary.get("day_profit", 0.0)
+        summary["has_intraday_est"] = False
+        summary["est_updated_at"] = None
+    return {"summary": summary, "settings": get_all_settings_public()}, enriched
+
+
+@app.get("/api/bootstrap", dependencies=[Depends(require_auth)])
+def get_bootstrap(full: bool = False) -> Dict[str, Any]:
+    """Single-roundtrip initial payload with parallel intraday & market index fetching."""
+    raw_holdings = list_holdings()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_est = pool.submit(_enrich_holdings_intraday, raw_holdings)
+        f_idx = pool.submit(fetch_market_indices, False)
+        summary = compute_portfolio_summary()
+        enriched = f_est.result()
+        try:
+            indices = f_idx.result()
+        except Exception:
+            indices = None
+
     est_items = [h for h in enriched if h.get("est_day_pnl") is not None]
     if est_items:
         est_total = sum(
@@ -537,10 +567,6 @@ def get_bootstrap(full: bool = False) -> Dict[str, Any]:
 
     settings = get_all_settings_public()
     budget = float(settings.get("monthly_budget") or 2000.0)
-    try:
-        indices = fetch_market_indices(force=False)
-    except Exception:
-        indices = None
 
     payload: Dict[str, Any] = {
         "dashboard": {"summary": summary, "settings": settings},
@@ -1206,10 +1232,21 @@ def api_market_trend(symbol: str, range: str = "1m") -> Dict[str, Any]:
 
 @app.post("/api/market/sync", dependencies=[Depends(require_auth)])
 def api_sync_market() -> Dict[str, Any]:
-    res = sync_all_prices()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_sync = pool.submit(sync_all_prices)
+        f_idx = pool.submit(fetch_market_indices, True)
+        res = f_sync.result()
+        indices = f_idx.result()
     snap = record_today_snapshot()
-    indices = fetch_market_indices(force=True)
-    return {"sync": res, "snapshot": snap, "indices": indices}
+    dashboard, holdings = _build_dashboard_and_holdings()
+    return {
+        "sync": res,
+        "snapshot": snap,
+        "indices": indices,
+        "dashboard": dashboard,
+        "holdings": holdings,
+        "watchlist": list_watchlist(),
+    }
 
 
 class ExternalJsonImportReq(BaseModel):

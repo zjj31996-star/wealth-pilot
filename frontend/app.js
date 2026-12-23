@@ -133,6 +133,7 @@ async function api(path, options = {}) {
   if (resp.status === 401) {
     state.token = "";
     localStorage.removeItem("wp_token");
+    localStorage.removeItem("wp_boot_cache_v1");
     showLock();
     throw new Error("登录状态失效，请重新解锁");
   }
@@ -297,6 +298,19 @@ async function refreshAll() {
     state.loadedTabs.settings = false;
   }
 
+  try {
+    localStorage.setItem("wp_boot_cache_v1", JSON.stringify({
+      ts: Date.now(),
+      dashboard: state.dashboard,
+      accounts: state.accounts,
+      holdings: state.holdings,
+      watchlist: state.watchlist,
+      dca_plans: state.dcaPlans,
+      drafts: state.drafts,
+      indices: state.indices,
+      rebalance_sim: state.rebalanceSim,
+    }));
+  } catch (_) {}
   document.getElementById("topbarSub").textContent = `个人私有库 · ${state.dashboard.summary.as_of.slice(5)}`;
   const badge = document.getElementById("draftBadge");
   if (state.drafts.length > 0) {
@@ -513,6 +527,7 @@ function renderOverview() {
                 .join("")}
             </div>
           </div>` : ""}
+          ${renderTurnoverBanner(idxData.a_share_turnover)}
           ${idxData.cn?.length ? `<div class="indices-section">
             <div class="indices-label"><span>A股核心指数（含科创50/100）</span><span>${esc(idxData.cn[0]?.updated_at || "")}</span></div>
             <div class="indices-grid cols-3">${renderIdxTiles(idxData.cn.slice(0, 6), "indices")}</div>
@@ -2501,7 +2516,7 @@ window.clearDemo = async () => {
   await api("/api/demo/clear", { method: "POST" });
   state.aiBundle = null; state.rebalanceSim = null; toast("仓库已清空"); await refreshAll();
 };
-window.logout = () => { state.token = ""; localStorage.removeItem("wp_token"); showLock(); };
+window.logout = () => { state.token = ""; localStorage.removeItem("wp_token"); localStorage.removeItem("wp_boot_cache_v1"); showLock(); };
 
 // ---------- Bootstrap ----------
 document.getElementById("btnJumpAi").onclick = () => {
@@ -2550,15 +2565,12 @@ async function maybeAutoSyncMarket() {
     localStorage.setItem("wp_last_auto_sync", String(Date.now()));
     const res = await api("/api/market/sync", { method: "POST" });
     if (res?.indices) state.indices = res.indices;
-    const [dash, holdings, watchlist] = await Promise.all([
-      api("/api/dashboard"),
-      api("/api/holdings"),
-      api("/api/watchlist"),
-    ]);
-    state.dashboard = dash;
-    state.holdings = holdings;
-    state.watchlist = watchlist;
-    document.getElementById("topbarSub").textContent = `个人私有库 · ${dash.summary.as_of.slice(5)}`;
+    if (res?.dashboard) state.dashboard = res.dashboard;
+    if (res?.holdings) state.holdings = res.holdings;
+    if (res?.watchlist) state.watchlist = res.watchlist;
+    if (state.dashboard?.summary?.as_of) {
+      document.getElementById("topbarSub").textContent = `个人私有库 · ${state.dashboard.summary.as_of.slice(5)}`;
+    }
     renderActiveTab();
   } catch (_) {}
 }
@@ -2768,6 +2780,112 @@ window.studySectorFromMarket = (sectorName, code) => {
   toast(`已填入【${sectorName}】研学指令，点击发送即可分析`);
 };
 
+
+
+// ---------- A-Share Real-Time Turnover & Regime Meaning ----------
+function fmtTurnoverYi(yi) {
+  const v = Number(yi || 0);
+  if (v >= 10000) return (v / 10000).toFixed(2) + " 万亿";
+  return Math.round(v).toLocaleString("en-US") + " 亿";
+}
+
+function renderTurnoverBanner(tv) {
+  if (!tv || !(tv.total_yi > 0)) return "";
+  const pillCls =
+    tv.tone === "up" ? "pill-up" :
+    tv.tone === "warn" ? "pill-gold" :
+    tv.tone === "primary" ? "pill-primary" :
+    tv.tone === "down" ? "pill-down" : "";
+  const estTxt = tv.is_intraday && tv.est_total_yi
+    ? `<span class="tv-est num">预估全天 <b>${fmtTurnoverYi(tv.est_total_yi)}</b> <span class="muted">(${Math.round(tv.progress_pct || 0)}%)</span></span>`
+    : `<span class="tv-est muted">今日全天已收盘</span>`;
+  return `<div class="turnover-card" onclick="openTurnoverGuideModal()">
+    <div class="turnover-top">
+      <div style="display:flex; align-items:baseline; gap:8px; flex-wrap:wrap;">
+        <span class="turnover-title">大A实时成交额</span>
+        <span class="turnover-main num">${fmtTurnoverYi(tv.total_yi)}</span>
+        <span class="pill ${pillCls}" style="font-size:10.5px; padding:2px 7px;">${esc(tv.level_label || "")}</span>
+      </div>
+      <span class="muted" style="font-size:10.5px;">含义解读 ›</span>
+    </div>
+    <div class="turnover-mid">
+      ${estTxt}
+      <span class="muted num" style="font-size:10.5px;">沪 ${Math.round(tv.sh_yi)}亿 · 深 ${Math.round(tv.sz_yi)}亿 · 北 ${Math.round(tv.bj_yi)}亿</span>
+    </div>
+    <div class="turnover-meaning">
+      <div class="turnover-pv">${esc(tv.pv_signal || "")}</div>
+      <div class="muted" style="font-size:11.5px; line-height:1.45; margin-top:2px;">${esc(tv.meaning || "")}${esc(tv.action_hint || "")}</div>
+    </div>
+  </div>`;
+}
+
+window.openTurnoverGuideModal = () => {
+  const tv = state.indices?.a_share_turnover;
+  const tiers = [
+    { key: "ice", range: "< 0.8 万亿", label: "极度地量 · 冰点观望", desc: "场外增量资金枯竭，存量微弱博弈。热点难持续，适合磨底期耐心按计划定投宽基，不追题材。" },
+    { key: "shrink", range: "0.8 ~ 1.2 万亿", label: "存量博弈 · 缩量轮动", desc: "资金只够支撑少数板块轮动（红利防守或单一题材），盘中脉冲易「一日游」，切忌追涨拉升。" },
+    { key: "healthy", range: "1.2 ~ 1.8 万亿", label: "温和放量 · 健康活跃", desc: "市场流动性充裕且情绪理性，主线板块与成长宽基具备承接力，最适合持有与逢回调低吸。" },
+    { key: "active", range: "1.8 ~ 2.5 万亿", label: "放量活跃 · 增量入场", desc: "场外资金加速流入、赚钱效应扩散，但日内振幅放大；稳住底仓少换手，严控单一赛道上限。" },
+    { key: "overheat", range: "≥ 2.5 万亿", label: "天量亢奋 · 情绪过热", desc: "短线资金高度拥挤、换手剧烈，常伴随剧烈宽幅震荡或阶段高点；严禁上头追高，优先核对止盈纪律。" },
+  ];
+
+  const liveBlock = tv
+    ? `<div class="turnover-modal-live">
+        <div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px;">
+          <div>
+            <div class="muted" style="font-size:11px;">沪深北全市场实时总成交额（${esc(tv.updated_at || "")}）</div>
+            <div class="num" style="font-size:22px; font-weight:800; margin-top:2px;">${fmtTurnoverYi(tv.total_yi)}</div>
+          </div>
+          <div style="text-align:right;">
+            <span class="pill pill-primary" style="font-size:11px;">${esc(tv.level_label)}</span>
+            ${tv.is_intraday && tv.est_total_yi ? `<div class="muted num" style="font-size:11.5px; margin-top:4px;">预估全天 <b>${fmtTurnoverYi(tv.est_total_yi)}</b></div>` : ""}
+          </div>
+        </div>
+        <div class="turnover-split-3 num">
+          <div><span class="muted">上证</span><b>${Number(tv.sh_yi).toLocaleString("en-US", { maximumFractionDigits: 1 })} 亿</b></div>
+          <div><span class="muted">深证</span><b>${Number(tv.sz_yi).toLocaleString("en-US", { maximumFractionDigits: 1 })} 亿</b></div>
+          <div><span class="muted">北证</span><b>${Number(tv.bj_yi).toLocaleString("en-US", { maximumFractionDigits: 1 })} 亿</b></div>
+        </div>
+        ${tv.is_intraday ? `<div style="margin-top:8px;">
+          <div style="display:flex; justify-content:space-between; font-size:10.5px;" class="muted">
+            <span>盘中成交量加权进度（按开盘/尾盘密集度估算）</span><span>${Math.round(tv.progress_pct || 0)}%</span>
+          </div>
+          <div style="height:5px; border-radius:999px; background:var(--border); overflow:hidden; margin-top:4px;">
+            <div style="height:100%; width:${Math.min(100, Math.max(2, tv.progress_pct || 0))}%; background:var(--primary); border-radius:999px;"></div>
+          </div>
+        </div>` : ""}
+        <div class="turnover-meaning" style="margin-top:10px;">
+          <div class="turnover-pv">${esc(tv.pv_signal || "")}</div>
+          <div class="muted" style="font-size:12px; line-height:1.5; margin-top:3px;">${esc(tv.meaning || "")}${esc(tv.action_hint || "")}</div>
+        </div>
+      </div>`
+    : `<div class="muted" style="padding:12px 0;">暂无大 A 实时成交额数据</div>`;
+
+  const tierHtml = tiers
+    .map((t) => {
+      const active = tv && tv.level_key === t.key;
+      return `<div class="turnover-tier-row ${active ? "active" : ""}">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:2px;">
+          <strong style="font-size:12.5px;">${esc(t.label)} ${active ? '<span class="pill pill-primary" style="font-size:10px; padding:1px 6px; margin-left:4px;">当前水位</span>' : ""}</strong>
+          <span class="num muted" style="font-size:11.5px; font-weight:700;">${esc(t.range)}</span>
+        </div>
+        <div class="muted" style="font-size:11.5px; line-height:1.45;">${esc(t.desc)}</div>
+      </div>`;
+    })
+    .join("");
+
+  openModal(
+    "大A实时成交量与量能水位解码",
+    `<div>
+      ${liveBlock}
+      <div class="indices-label" style="margin-top:12px;"><span>全市场成交额 5 档水位含义（基金/ETF 配置视角）</span></div>
+      <div style="display:flex; flex-direction:column; gap:6px;">${tierHtml}</div>
+      <div style="margin-top:12px;">
+        <button type="button" class="btn btn-soft btn-full" onclick="openMarketDetail('indices')">查看全部 A股 / 美股指数</button>
+      </div>
+    </div>`
+  );
+};
 
 // ---------- Precious Metals & Commodities Sparkline + Detail Trend Modal ----------
 const _TREND_RANGE_LABELS = { "1d": "今日", "1m": "近1月", "3m": "近3月", "1y": "近1年", "5y": "近5年" };
@@ -3238,6 +3356,7 @@ window.openMarketDetail = (tab = "indices") => {
   `;
 
   const indicesBody = `
+    ${renderTurnoverBanner(d.a_share_turnover)}
     <div style="margin-bottom:14px;">
       <div class="indices-label"><span>A股全部核心指数 (${(d.cn || []).length})</span><span>${esc(d.cn?.[0]?.updated_at || "")}</span></div>
       <div class="indices-grid cols-3">${tileHtml(d.cn || [])}</div>
@@ -3353,15 +3472,12 @@ document.getElementById("btnSyncMarket").onclick = async () => {
   try {
     const res = await api("/api/market/sync", { method: "POST" });
     if (res.indices) state.indices = res.indices;
-    const [dash, holdings, watchlist] = await Promise.all([
-      api("/api/dashboard"),
-      api("/api/holdings"),
-      api("/api/watchlist"),
-    ]);
-    state.dashboard = dash;
-    state.holdings = holdings;
-    state.watchlist = watchlist;
-    document.getElementById("topbarSub").textContent = `个人私有库 · ${dash.summary.as_of.slice(5)}`;
+    if (res.dashboard) state.dashboard = res.dashboard;
+    if (res.holdings) state.holdings = res.holdings;
+    if (res.watchlist) state.watchlist = res.watchlist;
+    if (state.dashboard?.summary?.as_of) {
+      document.getElementById("topbarSub").textContent = `个人私有库 · ${state.dashboard.summary.as_of.slice(5)}`;
+    }
     renderActiveTab();
     toast(`行情已更新：持仓 ${res.sync.updated_count} 只，观察池 ${res.sync.watchlist_updated} 只`);
   } catch (err) { toast(err.message); }
@@ -3380,6 +3496,25 @@ applyTheme();
   document.getElementById("loginServerUrl").value = state.serverUrl;
   if (!state.token) { showLock(); return; }
   showApp();
+  // Instant first-paint from local cache while live /api/bootstrap refreshes in background
+  try {
+    const rawCache = localStorage.getItem("wp_boot_cache_v1");
+    if (rawCache) {
+      const cached = JSON.parse(rawCache);
+      if (cached && cached.dashboard && Date.now() - Number(cached.ts || 0) < 24 * 3600 * 1000) {
+        state.dashboard = cached.dashboard;
+        state.accounts = cached.accounts || [];
+        state.holdings = cached.holdings || [];
+        state.watchlist = cached.watchlist || [];
+        state.dcaPlans = cached.dca_plans || [];
+        state.drafts = cached.drafts || [];
+        if (cached.indices) state.indices = cached.indices;
+        if (cached.rebalance_sim) state.rebalanceSim = cached.rebalance_sim;
+        document.getElementById("topbarSub").textContent = "正在同步最新行情…";
+        renderActiveTab();
+      }
+    }
+  } catch (_) {}
   try {
     await refreshAll();
     maybeAutoSyncMarket();
