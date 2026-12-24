@@ -968,6 +968,10 @@ input:focus, select:focus, textarea:focus {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+.indices-grid.cols-2-fixed {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .indices-grid.cols-3-fixed {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
@@ -1004,6 +1008,49 @@ input:focus, select:focus, textarea:focus {
 .index-tile.commodity-tile {
   background: linear-gradient(135deg, rgba(249, 115, 22, 0.08) 0%, var(--surface-subtle) 75%);
   border-color: rgba(249, 115, 22, 0.22);
+}
+
+.index-tile.sector-curve-tile {
+  background: linear-gradient(135deg, rgba(59, 130, 246, 0.08) 0%, var(--surface-subtle) 75%);
+  border-color: rgba(59, 130, 246, 0.22);
+}
+
+.index-tile.sector-add-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 2px;
+  border-style: dashed;
+  border-color: var(--border-strong);
+  background: transparent;
+}
+
+.sector-add-plus {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.1;
+  color: var(--primary, #3b82f6);
+}
+
+.sector-add-txt {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-sec);
+}
+
+.sector-pin-empty {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-strong);
+  text-align: center;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.sector-pin-empty:hover {
+  border-color: var(--primary, #3b82f6);
 }
 
 /* Mini Sparkline & Asset Trend Detail Modal */
@@ -1211,6 +1258,50 @@ input:focus, select:focus, textarea:focus {
   border-radius: 9px;
   background: var(--surface, #ffffff);
   border: 1px solid var(--border);
+}
+
+.sector-sub-row.clickable {
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.sector-sub-row.clickable:hover {
+  border-color: var(--primary, #3b82f6);
+}
+
+.sector-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.sector-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.sector-pin-btn:hover {
+  border-color: #f59e0b;
+  color: #f59e0b;
+}
+
+.sector-pin-btn.pinned {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
 }
 
 .board-split {

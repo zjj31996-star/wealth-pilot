@@ -468,11 +468,46 @@ function renderOverview() {
       </div>`
     : "";
 
+  const pinnedSectorItems = getPinnedSectorItems();
+  const pinnedColsCls = pinnedSectorItems.length >= 3 ? "cols-3-fixed" : "cols-2-fixed";
+  const pinnedSectorStripHtml = idxData.sectors?.length
+    ? `<div class="indices-section">
+        <div class="indices-label">
+          <span>关注板块曲线（与原油同款 · 点击看分时/5年）</span>
+          <button type="button" class="btn btn-xs btn-ghost" style="padding:2px 6px;" onclick="openMarketDetail('sectors')">管理关注 (${pinnedSectorItems.length}/6) →</button>
+        </div>
+        ${pinnedSectorItems.length
+          ? `<div class="indices-grid ${pinnedColsCls}">
+              ${pinnedSectorItems
+                .map((sec, idx) => {
+                  const cls = colorClass(sec.change_pct);
+                  const sign = sec.change_pct > 0 ? "+" : "";
+                  const spk = renderMiniSparkSvg(getSparkPoints(sec), sec.change_pct, "ov_s_" + idx, 24);
+                  return `<div class="index-tile sector-curve-tile" onclick="openAssetTrendModal('${esc(sec.symbol)}', '1d', false, 'sectors')">
+                    <div class="idx-name">${esc(sec.name)} <span class="muted" style="font-size:10px;">${esc(sec.symbol)}</span></div>
+                    <div class="idx-price num">${Number(sec.price).toLocaleString("en-US", { minimumFractionDigits: 3, maximumFractionDigits: 3 })} <span class="muted" style="font-size:10px; font-weight:500;">元</span></div>
+                    <div class="idx-chg num ${cls}">${sign}${sec.change_pct.toFixed(2)}% · ${sign}${Number(sec.change || 0).toFixed(3)}</div>
+                    <div class="tile-spark-wrap" data-spark-slot="${esc(sec.symbol)}">${spk}</div>
+                  </div>`;
+                })
+                .join("")}
+              ${pinnedSectorItems.length === 1
+                ? `<div class="index-tile sector-add-tile" onclick="openMarketDetail('sectors')">
+                    <div class="sector-add-plus">+</div>
+                    <div class="sector-add-txt">添加更多板块曲线</div>
+                    <div class="muted" style="font-size:10px;">支持全部 12 大行业与细分 ETF</div>
+                  </div>`
+                : ""}
+            </div>`
+          : `<div class="sector-pin-empty muted" onclick="openMarketDetail('sectors')">暂未钉选关注板块 · 点击前往「行业涨跌」点亮 ☆ 即可显示走势曲线</div>`}
+      </div>`
+    : "";
+
   const topSectorsPreview = (idxData.sectors || []).slice(0, 4);
   const sectorStripHtml = topSectorsPreview.length
     ? `<div class="indices-section">
         <div class="indices-label">
-          <span>热门行业赛道</span>
+          <span>热门行业赛道（点击看走势）</span>
           <button type="button" class="btn btn-xs btn-ghost" style="padding:2px 6px;" onclick="openMarketDetail('sectors')">查看全部行业 →</button>
         </div>
         <div class="indices-grid cols-4">
@@ -480,10 +515,10 @@ function renderOverview() {
             .map((sec) => {
               const cls = colorClass(sec.change_pct);
               const sign = sec.change_pct > 0 ? "+" : "";
-              return `<div class="index-tile" onclick="openMarketDetail('sectors')">
+              return `<div class="index-tile" onclick="openAssetTrendModal('${esc(sec.symbol)}', '1d', false, 'sectors')">
                 <div class="idx-name">${esc(sec.name)}</div>
                 <div class="idx-chg num ${cls}" style="font-size:13px; margin-top:3px;">${sign}${sec.change_pct.toFixed(2)}%</div>
-                <div class="muted" style="font-size:10.5px;">${esc(sec.symbol)}</div>
+                <div class="muted" style="font-size:10.5px;">${esc(sec.symbol)} · 曲线 ›</div>
               </div>`;
             })
             .join("")}
@@ -536,6 +571,7 @@ function renderOverview() {
             <div class="indices-label"><span>美股核心指数</span><span>${esc(idxData.us[0]?.updated_at || "")}</span></div>
             <div class="indices-grid cols-4">${renderIdxTiles(idxData.us.slice(0, 4), "indices")}</div>
           </div>` : ""}
+          ${pinnedSectorStripHtml}
           ${sectorStripHtml}
         </div>`
       : "";
@@ -2937,17 +2973,99 @@ const _TREND_META_FALLBACK = {
 };
 const _sparkInflight = new Set();
 
-function getAssetDecimals(symbol, price) {
+function getAssetDecimals(symbol, price, isSector = false) {
   if (_TREND_META_FALLBACK[symbol]) return _TREND_META_FALLBACK[symbol].dec;
+  if (isSector) return 3;
   const p = Number(price || 0);
   return p >= 1000 ? 0 : (p < 10 ? 3 : 2);
+}
+
+function getPinnedSectorCurves() {
+  const fromSettings = state.dashboard?.settings?.pinned_sector_curves;
+  if (Array.isArray(fromSettings)) return fromSettings;
+  return ["562500"];
+}
+
+function findLiveSectorItem(symbol) {
+  const sectors = state.indices?.sectors || [];
+  for (const sec of sectors) {
+    if (sec.symbol === symbol) {
+      return { ...sec, unit: "元", isSector: true };
+    }
+  }
+  for (const sec of sectors) {
+    for (const sub of sec.sub_sectors || []) {
+      if (sub.symbol === symbol) {
+        return { ...sub, unit: "元", isSector: true, parent_name: sec.name };
+      }
+    }
+  }
+  return null;
+}
+
+function getPinnedSectorItems() {
+  const pins = getPinnedSectorCurves();
+  const out = [];
+  for (const sym of pins) {
+    const it = findLiveSectorItem(sym);
+    if (it) out.push(it);
+  }
+  return out;
 }
 
 function findLiveCommodityItem(symbol) {
   const d = state.indices || {};
   const all = [...(d.gold || []), ...(d.commodities || [])];
-  return all.find((x) => x.symbol === symbol) || null;
+  const hit = all.find((x) => x.symbol === symbol);
+  if (hit) return hit;
+  return findLiveSectorItem(symbol);
 }
+
+window.togglePinSectorCurve = async (symbol, ev, reopenContext = "") => {
+  if (ev && ev.stopPropagation) ev.stopPropagation();
+  const cur = [...getPinnedSectorCurves()];
+  const idx = cur.indexOf(symbol);
+  const live = findLiveSectorItem(symbol);
+  const label = live?.name || symbol;
+  let next;
+  let added = false;
+  if (idx >= 0) {
+    next = cur.filter((s) => s !== symbol);
+  } else {
+    if (cur.length >= 6) {
+      toast("最多同时关注 6 个板块曲线，请先取消一个");
+      return;
+    }
+    next = [...cur, symbol];
+    added = true;
+  }
+
+  if (!state.dashboard) state.dashboard = { summary: {}, settings: {} };
+  if (!state.dashboard.settings) state.dashboard.settings = {};
+  state.dashboard.settings.pinned_sector_curves = next;
+
+  renderOverview();
+  if (reopenContext === "sectors") {
+    openMarketDetail("sectors");
+  } else if (reopenContext.startsWith("trend:")) {
+    const parts = reopenContext.split(":");
+    openAssetTrendModal(symbol, parts[1] || "1d", false, parts[2] || "sectors");
+  }
+  if (added) ensureCommoditySparksLoaded();
+  toast(added ? `已将「${label}」加入关注曲线` : `已取消关注「${label}」曲线`);
+
+  try {
+    const updated = await api("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ pinned_sector_curves: next }),
+    });
+    if (state.dashboard?.settings) {
+      state.dashboard.settings = updated;
+    }
+  } catch (err) {
+    toast(err.message || "保存关注板块失败");
+  }
+};
 
 function getSparkPoints(item) {
   if (!state.sparkCache) state.sparkCache = {};
@@ -3010,14 +3128,29 @@ function paintDomSparkSlots(symbol) {
 }
 
 let _sparkQueueRunning = false;
+let _sparkQueueRescan = false;
 async function ensureCommoditySparksLoaded() {
-  if (!state.token || _sparkQueueRunning) return;
-  const d = state.indices || {};
-  const items = [...(d.gold || []), ...(d.commodities || [])];
+  if (!state.token) return;
+  if (_sparkQueueRunning) {
+    _sparkQueueRescan = true;
+    return;
+  }
   if (!state.sparkCache) state.sparkCache = {};
   if (!state.trendCache) state.trendCache = {};
 
-  const queue = items.filter((item) => item?.symbol && getSparkPoints(item).length < 2 && !_sparkInflight.has(item.symbol));
+  const collectQueue = () => {
+    const d = state.indices || {};
+    const items = [...(d.gold || []), ...(d.commodities || []), ...getPinnedSectorItems()];
+    const seen = new Set();
+    return items.filter((item) => {
+      const sym = item?.symbol;
+      if (!sym || seen.has(sym)) return false;
+      seen.add(sym);
+      return getSparkPoints(item).length < 2 && !_sparkInflight.has(sym);
+    });
+  };
+
+  let queue = collectQueue();
   if (!queue.length) return;
   _sparkQueueRunning = true;
 
@@ -3045,9 +3178,14 @@ async function ensureCommoditySparksLoaded() {
   };
 
   try {
-    await Promise.all([worker(), worker()]);
+    while (queue.length) {
+      _sparkQueueRescan = false;
+      await Promise.all([worker(), worker()]);
+      queue = _sparkQueueRescan ? collectQueue() : [];
+    }
   } finally {
     _sparkQueueRunning = false;
+    _sparkQueueRescan = false;
   }
 }
 
@@ -3208,17 +3346,19 @@ function bindTrendChartScrub(trendData, dec) {
   svg.ontouchend = resetToLatest;
 }
 
-window.openAssetTrendModal = async (symbol, range = "1d", forceReload = false) => {
+window.openAssetTrendModal = async (symbol, range = "1d", forceReload = false, returnTab = "") => {
   const rk = ["1d", "1m", "3m", "1y", "5y"].includes(range) ? range : "1d";
   if (!state.trendCache) state.trendCache = {};
   if (!state.sparkCache) state.sparkCache = {};
   state.activeTrendQuery = `${symbol}:${rk}`;
 
   const live = findLiveCommodityItem(symbol);
+  const isSector = !!live?.isSector;
+  const backTab = returnTab || (isSector ? "sectors" : "gold");
   const meta = _TREND_META_FALLBACK[symbol] || {};
   const dispName = live?.name || meta.name || symbol;
-  const dispUnit = live?.unit || meta.unit || "";
-  const dec = getAssetDecimals(symbol, live?.price);
+  const dispUnit = live?.unit || meta.unit || (isSector ? "元" : "");
+  const dec = getAssetDecimals(symbol, live?.price, isSector);
   const fmtP = (v) => Number(v).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec });
 
   const cacheKey = `${symbol}:${rk}`;
@@ -3236,6 +3376,8 @@ window.openAssetTrendModal = async (symbol, range = "1d", forceReload = false) =
     const pctSign = rangePct != null && rangePct > 0 ? "+" : "";
     const highTxt = hasPts ? fmtP(trendData.high) : "--";
     const lowTxt = hasPts ? fmtP(trendData.low) : "--";
+    const isPinned = isSector && getPinnedSectorCurves().includes(symbol);
+    const backLabel = backTab === "sectors" ? "← 返回行业涨跌" : "← 返回贵金属·大宗";
 
     let bodyArea = "";
     if (isLoading) {
@@ -3268,20 +3410,22 @@ window.openAssetTrendModal = async (symbol, range = "1d", forceReload = false) =
         </div>
 
         <div class="seg-tabs" style="margin-bottom:10px;">
-          ${["1d", "1m", "3m", "1y", "5y"].map((k) => `<button type="button" class="seg-btn ${rk === k ? "active" : ""}" onclick="openAssetTrendModal('${esc(symbol)}', '${k}')">${_TREND_RANGE_LABELS[k]}</button>`).join("")}
+          ${["1d", "1m", "3m", "1y", "5y"].map((k) => `<button type="button" class="seg-btn ${rk === k ? "active" : ""}" onclick="openAssetTrendModal('${esc(symbol)}', '${k}', false, '${esc(backTab)}')">${_TREND_RANGE_LABELS[k]}</button>`).join("")}
         </div>
 
         ${bodyArea}
 
-        <div style="display:flex; gap:8px; margin-top:12px;">
-          <button type="button" class="btn btn-soft" style="flex:1;" onclick="openMarketDetail('gold')">← 返回贵金属·大宗</button>
-          ${rk === "1d" ? `<button type="button" class="btn btn-ghost" onclick="openAssetTrendModal('${esc(symbol)}', '1d', true)">刷新分时</button>` : ""}
+        <div style="display:flex; gap:8px; margin-top:12px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-soft" style="flex:1;" onclick="openMarketDetail('${esc(backTab)}')">${backLabel}</button>
+          ${isSector ? `<button type="button" class="btn ${isPinned ? "btn-primary" : "btn-ghost"}" onclick="togglePinSectorCurve('${esc(symbol)}', event, 'trend:${rk}:${esc(backTab)}')">${isPinned ? "★ 已关注首页" : "☆ 关注到首页"}</button>` : ""}
+          ${rk === "1d" ? `<button type="button" class="btn btn-ghost" onclick="openAssetTrendModal('${esc(symbol)}', '1d', true, '${esc(backTab)}')">刷新分时</button>` : ""}
         </div>
       </div>
     `;
   };
 
-  const modalTitle = `${dispName} (${symbol}) · 价格走势`;
+  const titleSub = isSector && live?.etf_name && live.etf_name !== dispName ? `${live.etf_name} ${symbol}` : symbol;
+  const modalTitle = `${dispName} (${titleSub}) · 价格走势`;
   if (hasFreshCache) {
     openModal(modalTitle, buildShell(cachedEntry.data, false, false));
     bindTrendChartScrub(cachedEntry.data, dec);
@@ -3406,6 +3550,37 @@ window.openMarketDetail = (tab = "indices") => {
   `;
 
   const expandedMap = state.expandedSectors || {};
+  const pinnedSet = new Set(getPinnedSectorCurves());
+  const pinnedSecItems = getPinnedSectorItems();
+  const pinnedModalCols = pinnedSecItems.length >= 3 ? "cols-3-fixed" : "cols-2-fixed";
+  const pinnedModalSection = pinnedSecItems.length
+    ? `<div style="margin-bottom:14px;">
+        <div class="indices-label"><span>我的关注板块曲线（点击卡片看今日分时 / 5年走势）</span><span>${pinnedSecItems.length}/6</span></div>
+        <div class="indices-grid ${pinnedModalCols}">
+          ${pinnedSecItems
+            .map((sec, idx) => {
+              const cls = colorClass(sec.change_pct);
+              const sign = sec.change_pct > 0 ? "+" : "";
+              const spk = renderMiniSparkSvg(getSparkPoints(sec), sec.change_pct, "md_s_" + idx, 28);
+              return `<div class="index-tile sector-curve-tile" onclick="openAssetTrendModal('${esc(sec.symbol)}', '1d', false, 'sectors')">
+                <div class="idx-name">${esc(sec.name)} <span class="muted" style="font-size:10px;">${esc(sec.symbol)}</span></div>
+                <div class="idx-price num">${Number(sec.price).toLocaleString("en-US", { minimumFractionDigits: 3, maximumFractionDigits: 3 })} <span class="muted" style="font-size:10px;">元</span></div>
+                <div class="idx-chg num ${cls}">${sign}${sec.change_pct.toFixed(2)}% · ${sign}${Number(sec.change || 0).toFixed(3)}</div>
+                <div class="tile-spark-wrap modal-spark" data-spark-slot="${esc(sec.symbol)}">${spk}</div>
+                <div class="tile-foot-meta muted"><span>${esc(sec.updated_at || "")}</span><span>走势 ›</span></div>
+              </div>`;
+            })
+            .join("")}
+          ${pinnedSecItems.length === 1
+            ? `<div class="index-tile sector-add-tile" style="cursor:default;">
+                <div class="sector-add-txt">点下方任意板块右侧 ☆</div>
+                <div class="muted" style="font-size:10.5px;">即可加入对比卡片（最多 6 个）</div>
+              </div>`
+            : ""}
+        </div>
+      </div>`
+    : "";
+
   const sectorRows = (d.sectors || [])
     .map((sec) => {
       const cls = colorClass(sec.change_pct);
@@ -3413,6 +3588,7 @@ window.openMarketDetail = (tab = "indices") => {
       const subs = sec.sub_sectors || [];
       const hasSubs = subs.length > 0;
       const isExpanded = hasSubs && !!expandedMap[sec.symbol];
+      const secPinned = pinnedSet.has(sec.symbol);
       const lead = sec.lead_sub;
       const leadBadge = !isExpanded && lead
         ? `<span class="sector-lead-pill num ${colorClass(lead.change_pct)}">领涨: ${esc(lead.name)} ${lead.change_pct > 0 ? "+" : ""}${lead.change_pct.toFixed(2)}%</span>`
@@ -3422,22 +3598,29 @@ window.openMarketDetail = (tab = "indices") => {
             .map((sub) => {
               const sCls = colorClass(sub.change_pct);
               const sSign = sub.change_pct > 0 ? "+" : "";
-              return `<div class="sector-sub-row">
-                <div>
+              const subPinned = pinnedSet.has(sub.symbol);
+              return `<div class="sector-sub-row clickable" onclick="openAssetTrendModal('${esc(sub.symbol)}', '1d', false, 'sectors')">
+                <div style="min-width:0; flex:1;">
                   <div style="font-weight:600; font-size:12.5px;">${esc(sub.name)} <span class="muted" style="font-weight:400;">(${esc(sub.etf_name)} ${esc(sub.symbol)})</span></div>
                 </div>
-                <div style="display:flex; align-items:center; gap:8px;">
+                <div class="sector-row-actions">
                   <span class="num ${sCls}" style="font-weight:700; font-size:12.5px;">${sSign}${sub.change_pct.toFixed(2)}%</span>
-                  <button type="button" class="btn btn-xs btn-soft" onclick="studySectorFromMarket('${esc(sub.name)}','${esc(sub.symbol)}')">研学</button>
+                  <button type="button" class="sector-pin-btn ${subPinned ? "pinned" : ""}" title="${subPinned ? "取消关注曲线" : "钉选到首页曲线"}" onclick="togglePinSectorCurve('${esc(sub.symbol)}', event, 'sectors')">${subPinned ? "★" : "☆"}</button>
+                  <button type="button" class="btn btn-xs btn-soft" onclick="event.stopPropagation(); openAssetTrendModal('${esc(sub.symbol)}', '1d', false, 'sectors')">曲线</button>
+                  <button type="button" class="btn btn-xs btn-soft" onclick="event.stopPropagation(); studySectorFromMarket('${esc(sub.name)}','${esc(sub.symbol)}')">研学</button>
                 </div>
               </div>`;
             })
             .join("")}</div>`
         : "";
 
+      const rowClick = hasSubs
+        ? `onclick="toggleSectorExpand('${esc(sec.symbol)}')"`
+        : `onclick="openAssetTrendModal('${esc(sec.symbol)}', '1d', false, 'sectors')"`;
+
       return `<div class="sector-group">
-        <div class="sector-rank-row ${hasSubs ? "expandable" : ""}" ${hasSubs ? `onclick="toggleSectorExpand('${esc(sec.symbol)}')"` : ""}>
-          <div style="min-width:0;">
+        <div class="sector-rank-row expandable" ${rowClick}>
+          <div style="min-width:0; flex:1;">
             <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-weight:700; font-size:13px;">
               ${hasSubs ? `<span class="sector-chevron">${isExpanded ? "▾" : "▸"}</span>` : ""}
               <span>${esc(sec.name)}</span>
@@ -3449,8 +3632,10 @@ window.openMarketDetail = (tab = "indices") => {
               ${leadBadge}
             </div>
           </div>
-          <div style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+          <div class="sector-row-actions">
             <span class="num ${cls}" style="font-weight:700; font-size:13.5px;">${sign}${sec.change_pct.toFixed(2)}%</span>
+            <button type="button" class="sector-pin-btn ${secPinned ? "pinned" : ""}" title="${secPinned ? "取消关注曲线" : "钉选到首页曲线"}" onclick="togglePinSectorCurve('${esc(sec.symbol)}', event, 'sectors')">${secPinned ? "★" : "☆"}</button>
+            <button type="button" class="btn btn-xs btn-soft" onclick="event.stopPropagation(); openAssetTrendModal('${esc(sec.symbol)}', '1d', false, 'sectors')">曲线</button>
             <button type="button" class="btn btn-xs btn-soft" onclick="event.stopPropagation(); studySectorFromMarket('${esc(sec.name)}','${esc(sec.symbol)}')">研学</button>
           </div>
         </div>
@@ -3469,8 +3654,9 @@ window.openMarketDetail = (tab = "indices") => {
       .join("");
 
   const sectorsBody = `
+    ${pinnedModalSection}
     <div style="margin-bottom:14px;">
-      <div class="indices-label"><span>12 大基金行业赛道实时涨跌（按涨幅排序 · 点击展开细分）</span><span>${esc(d.fetched_at || "")}</span></div>
+      <div class="indices-label"><span>12 大基金行业赛道实时涨跌（点「曲线」看走势 · 点 ☆ 钉选到首页）</span><span>${esc(d.fetched_at || "")}</span></div>
       <div class="sector-rank-list">${sectorRows || '<div class="muted">暂无赛道行情</div>'}</div>
     </div>
     ${d.boards_up?.length || d.boards_down?.length ? `
@@ -3498,7 +3684,7 @@ window.openMarketDetail = (tab = "indices") => {
       ${activeTab === "gold" ? goldBody : activeTab === "sectors" ? sectorsBody : indicesBody}
     </div>`
   );
-  if (activeTab === "gold") ensureCommoditySparksLoaded();
+  if (activeTab === "gold" || activeTab === "sectors") ensureCommoditySparksLoaded();
 };
 
 document.getElementById("btnSyncMarket").onclick = async () => {

@@ -789,6 +789,39 @@ _TREND_SYMBOL_ALIASES: Dict[str, str] = {
     "SZ159985": "159985",
 }
 
+
+def _register_sector_trend_specs() -> None:
+    """Register all 12 primary sector ETFs and their sub-sector ETFs for on-demand trend curves."""
+    def _add(gtimg_code: str, sym: str, disp_name: str) -> None:
+        code = (sym or "").strip()
+        gt = (gtimg_code or "").strip().lower()
+        if not code or not gt:
+            return
+        secid = f"1.{code}" if gt.startswith("sh") else f"0.{code}"
+        if code not in _TREND_ASSET_SPECS:
+            _TREND_ASSET_SPECS[code] = {
+                "symbol": code,
+                "name": disp_name,
+                "unit": "元",
+                "dec": 3,
+                "kind": "etf_kline",
+                "gtimg": gt,
+                "secid": secid,
+                "divisor": 1.0,
+                "source": "腾讯财经",
+            }
+        _TREND_SYMBOL_ALIASES.setdefault(code.upper(), code)
+        _TREND_SYMBOL_ALIASES.setdefault(gt.upper(), code)
+
+    for spec in _SECTOR_ETF_SPECS:
+        _add(spec["gtimg"], spec["symbol"], spec["name"])
+    for spec in _SECTOR_ETF_SPECS:
+        for sub_gtimg, sub_sym, sub_name, _sub_etf in spec.get("sub_sectors", []):
+            _add(sub_gtimg, sub_sym, sub_name)
+
+
+_register_sector_trend_specs()
+
 _TREND_RANGE_POINTS: Dict[str, int] = {
     "1m": 22,
     "3m": 66,
@@ -1876,6 +1909,7 @@ def _fetch_market_indices_live() -> Dict[str, Any]:
                     "name": sub_name,
                     "etf_name": sub_etf,
                     **parsed_gtimg[sub_key],
+                    "spark": _get_cached_spark(sub_sym),
                 })
         sub_items.sort(key=lambda x: x["change_pct"], reverse=True)
         item = {
@@ -1883,6 +1917,7 @@ def _fetch_market_indices_live() -> Dict[str, Any]:
             "name": spec["name"],
             "etf_name": spec["etf_name"],
             **parsed_gtimg[key],
+            "spark": _get_cached_spark(spec["symbol"]),
             "sub_sectors": sub_items,
         }
         if sub_items:

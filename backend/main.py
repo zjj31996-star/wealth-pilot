@@ -206,6 +206,7 @@ class SettingsUpdateReq(BaseModel):
     ai_proxy_url: Optional[str] = None
     ai_write_mode: Optional[str] = None
     ai_thinking_mode: Optional[str] = None
+    pinned_sector_curves: Optional[List[str]] = None
 
 
 class AiChatReq(BaseModel):
@@ -615,6 +616,15 @@ def put_settings(req: SettingsUpdateReq) -> Dict[str, Any]:
         set_setting("ai_write_mode", req.ai_write_mode)
     if req.ai_thinking_mode is not None and req.ai_thinking_mode in ("fast", "deep"):
         set_setting("ai_thinking_mode", req.ai_thinking_mode)
+    if req.pinned_sector_curves is not None:
+        cleaned_pins: List[str] = []
+        for sym in req.pinned_sector_curves:
+            s = str(sym or "").strip()
+            if s and len(s) <= 16 and s not in cleaned_pins:
+                cleaned_pins.append(s)
+            if len(cleaned_pins) >= 6:
+                break
+        set_setting("pinned_sector_curves", json.dumps(cleaned_pins, ensure_ascii=False))
     if any(x is not None for x in (req.ai_provider, req.ai_api_key, req.ai_model, req.ai_base_url, req.ai_proxy_url)):
         active_slot = get_setting("ai_active_slot", "slot1")
         if active_slot not in ("slot1", "slot2"):

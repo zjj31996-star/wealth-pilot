@@ -575,6 +575,25 @@ def switch_ai_profile(slot: str) -> Dict[str, Any]:
     return get_all_settings_public()
 
 
+def get_pinned_sector_curves() -> List[str]:
+    """Return user's pinned sector/sub-sector ETF symbols for home sparkline strip (max 6)."""
+    raw = get_setting("pinned_sector_curves", '["562500"]')
+    try:
+        arr = json.loads(raw) if raw else []
+    except Exception:
+        arr = []
+    if not isinstance(arr, list):
+        return []
+    out: List[str] = []
+    for x in arr:
+        s = str(x or "").strip()
+        if s and s not in out:
+            out.append(s)
+        if len(out) >= 6:
+            break
+    return out
+
+
 def get_all_settings_public() -> Dict[str, Any]:
     ai_key = get_setting("ai_api_key", "")
     active_slot = get_setting("ai_active_slot", "slot1")
@@ -591,6 +610,7 @@ def get_all_settings_public() -> Dict[str, Any]:
         "single_sector_max_pct": float(get_setting("single_sector_max_pct", "15")),
         "track_cash": get_setting("track_cash", "0") == "1",
         "investor_goal": get_setting("investor_goal", ""),
+        "pinned_sector_curves": get_pinned_sector_curves(),
         "preset_sectors": PRESET_SECTORS,
         "ai_provider": get_setting("ai_provider", "gemini"),
         "ai_api_key_configured": bool(ai_key),
