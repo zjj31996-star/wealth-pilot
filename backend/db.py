@@ -9,7 +9,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 try:
@@ -814,7 +814,7 @@ def create_account(name: str, account_type: str, cash_balance: float, note: str 
             conn.execute(
                 """
                 INSERT INTO transactions(trade_date, account_id, action, amount, as_new_principal, reason, emotion)
-                VALUES (?, ?, 'deposit', ?, 1, '开户初始资金', 'calm')
+                VALUES (?, ?, 'deposit', ?, 1, '开户初始资金', '')
                 """,
                 (date.today().isoformat(), acc_id, round(cash_balance, 2)),
             )
@@ -861,12 +861,16 @@ def list_holdings() -> List[Dict[str, Any]]:
             """
         ).fetchall()
         fifo_lots: Dict[int, List[List[Any]]] = {}
+        today_buy_shares: Dict[int, float] = {}
         for tr in tx_rows:
             hid = int(tr["holding_id"])
             sh = float(tr["shares"])
             if tr["action"] == "buy":
+                tx_d_str = str(tr["trade_date"])[:10]
+                if tx_d_str == today_cn:
+                    today_buy_shares[hid] = today_buy_shares.get(hid, 0.0) + sh
                 try:
-                    dt_obj = date.fromisoformat(str(tr["trade_date"])[:10])
+                    dt_obj = date.fromisoformat(tx_d_str)
                 except ValueError:
                     dt_obj = today_date
                 fifo_lots.setdefault(hid, []).append([dt_obj, sh])
@@ -890,8 +894,15 @@ def list_holdings() -> List[Dict[str, Any]]:
             pnl_pct = (pnl / cost_val * 100.0) if cost_val > 0 else 0.0
             price_date = str(d.get("price_updated_at") or "").strip()[:10]
             price_is_today = price_date == today_cn
+            t_buy_sh = today_buy_shares.get(int(d["id"]), 0.0)
+            day_eligible_sh = max(0.0, d["shares"] - t_buy_sh)
             raw_day_pnl = (
                 d["shares"] * (d["current_price"] - d["prev_price"])
+                if d["prev_price"] and d["prev_price"] > 0
+                else 0.0
+            )
+            today_day_pnl = (
+                day_eligible_sh * (d["current_price"] - d["prev_price"])
                 if d["prev_price"] and d["prev_price"] > 0
                 else 0.0
             )
@@ -943,7 +954,8 @@ def list_holdings() -> List[Dict[str, Any]]:
             d["price_is_today"] = price_is_today
             d["latest_day_pnl"] = round(raw_day_pnl, 2)
             d["latest_day_pct"] = round(raw_day_pct, 2)
-            d["day_pnl"] = round(raw_day_pnl, 2) if price_is_today else 0.0
+            d["today_buy_shares"] = round(t_buy_sh, 6)
+            d["day_pnl"] = round(today_day_pnl, 2) if price_is_today else 0.0
             d["day_pct"] = round(raw_day_pct, 2) if price_is_today else 0.0
             d["holding_days"] = holding_days
             d["first_buy_date"] = first_buy_date
@@ -1061,11 +1073,125 @@ def update_holding_meta(
         return dict(conn.execute("SELECT * FROM holdings WHERE id = ?", (holding_id,)).fetchone())
 
 
-def delete_holding(holding_id: int) -> None:
+def delete_holding(holding_id: int, force: bool = False) -> None:
     with get_conn() as conn:
+        h = conn.execute("SELECT * FROM holdings WHERE id = ?", (holding_id,)).fetchone()
+        if not h:
+            raise ValueError("持仓标的不存在")
+        if not force:
+            if float(h["shares"] or 0.0) > 1e-6:
+                raise ValueError("该标的仍有持仓份额，请先卖出清仓或删除对应买入流水后再删除")
+            t_cnt = conn.execute("SELECT COUNT(*) FROM transactions WHERE holding_id = ?", (holding_id,)).fetchone()[0]
+            if t_cnt > 0:
+                raise ValueError("该标的关联了历史交易流水，直接删除会破坏账本与本金核对；请先在流水页清理相关记录")
         conn.execute("DELETE FROM dca_plans WHERE holding_id = ?", (holding_id,))
         conn.execute("UPDATE transactions SET holding_id = NULL WHERE holding_id = ?", (holding_id,))
         conn.execute("DELETE FROM holdings WHERE id = ?", (holding_id,))
+
+
+def _tx_cash_delta(action: str, amount: float, fee: float, as_new_principal: int) -> float:
+    amt = float(amount or 0.0)
+    f = float(fee or 0.0)
+    if action in ("deposit", "dividend", "interest"):
+        return amt
+    if action == "withdraw":
+        return -amt
+    if action == "buy":
+        return 0.0 if int(as_new_principal or 0) == 1 else -(amt + f)
+    if action == "sell":
+        return max(0.0, amt - f)
+    return 0.0
+
+
+def _dry_replay_holding_shares(conn: sqlite3.Connection, holding_id: int) -> float:
+    rows = conn.execute(
+        """
+        SELECT action, shares
+        FROM transactions
+        WHERE holding_id = ? AND action IN ('buy', 'sell')
+        ORDER BY trade_date ASC, id ASC
+        """,
+        (holding_id,),
+    ).fetchall()
+    sh = 0.0
+    for r in rows:
+        tx_sh = float(r["shares"] or 0.0)
+        if r["action"] == "buy":
+            sh += tx_sh
+        elif r["action"] == "sell":
+            sh = max(0.0, sh - min(sh, tx_sh))
+    return round(sh, 6)
+
+
+def _detect_opening_balance(conn: sqlite3.Connection, holding_id: int, cur_shares: float, cur_avg: float) -> Tuple[float, float]:
+    """Preserve any unrecorded manual opening shares if current shares exceed tx replay."""
+    replayed = _dry_replay_holding_shares(conn, holding_id)
+    if cur_shares > replayed + 1e-4:
+        return round(cur_shares - replayed, 6), float(cur_avg or 0.0)
+    return 0.0, 0.0
+
+
+def _replay_holding_txs(
+    conn: sqlite3.Connection,
+    holding_id: int,
+    opening_shares: float = 0.0,
+    opening_avg: float = 0.0,
+    validate_no_oversell: bool = True,
+) -> Tuple[float, float]:
+    """Chronologically replay buy/sell txs for a holding to keep shares, avg_cost, and realized_pnl exact."""
+    rows = conn.execute(
+        """
+        SELECT id, trade_date, action, amount, shares, price, fee, realized_pnl
+        FROM transactions
+        WHERE holding_id = ? AND action IN ('buy', 'sell')
+        ORDER BY trade_date ASC, id ASC
+        """,
+        (holding_id,),
+    ).fetchall()
+    sh = float(opening_shares or 0.0)
+    avg = float(opening_avg or 0.0) if sh > 1e-6 else 0.0
+    for r in rows:
+        act = r["action"]
+        amt = float(r["amount"] or 0.0)
+        tx_sh = float(r["shares"] or 0.0)
+        fee = float(r["fee"] or 0.0)
+        if act == "buy":
+            total_cost = sh * avg + amt + fee
+            sh += tx_sh
+            avg = (total_cost / sh) if sh > 1e-6 else 0.0
+        elif act == "sell":
+            if validate_no_oversell and (sh <= 1e-6 or tx_sh > sh + 1e-4):
+                raise ValueError(
+                    f"{r['trade_date']} 卖出份额({tx_sh:.4f})超过当时可用持仓({sh:.4f})，请检查交易日期或份额"
+                )
+            sell_sh = min(sh, tx_sh)
+            new_realized = round((amt - fee) - (sell_sh * avg), 2)
+            if abs(new_realized - float(r["realized_pnl"] or 0.0)) > 0.005:
+                conn.execute("UPDATE transactions SET realized_pnl=? WHERE id=?", (new_realized, r["id"]))
+            sh = max(0.0, sh - sell_sh)
+            avg = avg if sh > 1e-6 else 0.0
+
+    new_sh = round(sh, 6)
+    new_avg = round(avg, 6) if new_sh > 1e-6 else 0.0
+    conn.execute(
+        """
+        UPDATE holdings
+        SET shares=?, avg_cost=?, updated_at=datetime('now', 'localtime')
+        WHERE id=?
+        """,
+        (new_sh, new_avg, holding_id),
+    )
+    return new_sh, new_avg
+
+
+def _validate_amount_shares_price(action: str, amount: float, shares: float, price: float) -> None:
+    if shares > 0 and price > 0:
+        expected = shares * price
+        if abs(amount - expected) > max(1.0, expected * 0.15):
+            label = "卖出" if action == "sell" else "买入"
+            raise ValueError(
+                f"{label}金额(¥{amount:.2f})与 份额×单价(¥{expected:.2f})差异超过 15%，请核对金额、份额与单价"
+            )
 
 
 def delete_account(account_id: int) -> None:
@@ -1095,63 +1221,101 @@ def edit_transaction(
         row = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
         if not row:
             raise ValueError("交易记录不存在")
+        act = row["action"]
+        new_date = trade_date if trade_date is not None else row["trade_date"]
+        new_amount = round(float(amount), 2) if amount is not None else float(row["amount"])
+        if new_amount <= 0:
+            raise ValueError("交易金额必须大于 0")
+        new_price = round(float(price), 6) if price is not None else float(row["price"])
+        new_fee = round(float(fee), 2) if fee is not None else float(row["fee"])
+        new_as_new = (1 if as_new_principal else 0) if as_new_principal is not None else int(row["as_new_principal"])
+
+        if shares is not None:
+            new_shares = round(float(shares), 6)
+        elif act in ("buy", "sell") and (amount is not None or price is not None) and new_price > 0:
+            new_shares = round(new_amount / new_price, 6)
+        else:
+            new_shares = float(row["shares"])
+
+        if act in ("buy", "sell"):
+            if new_shares <= 0 or new_price <= 0:
+                raise ValueError("买入/卖出流水的份额与单价必须大于 0")
+            _validate_amount_shares_price(act, new_amount, new_shares, new_price)
+
+        opening_sh, opening_avg = 0.0, 0.0
+        hid = row["holding_id"]
+        if hid and act in ("buy", "sell"):
+            h = conn.execute("SELECT shares, avg_cost FROM holdings WHERE id = ?", (hid,)).fetchone()
+            if h:
+                opening_sh, opening_avg = _detect_opening_balance(conn, hid, float(h["shares"]), float(h["avg_cost"]))
+
+        new_realized = float(row["realized_pnl"] or 0.0)
+        if act in ("dividend", "interest"):
+            new_realized = new_amount
+
         conn.execute(
             """
             UPDATE transactions
             SET trade_date=?, amount=?, shares=?, price=?, fee=?, as_new_principal=?,
-                reason=?, emotion=?, lesson=?
+                realized_pnl=?, reason=?, emotion=?, lesson=?
             WHERE id=?
             """,
             (
-                trade_date if trade_date is not None else row["trade_date"],
-                round(float(amount), 2) if amount is not None else row["amount"],
-                round(float(shares), 6) if shares is not None else row["shares"],
-                round(float(price), 6) if price is not None else row["price"],
-                round(float(fee), 2) if fee is not None else row["fee"],
-                (1 if as_new_principal else 0) if as_new_principal is not None else row["as_new_principal"],
+                new_date,
+                new_amount,
+                new_shares,
+                new_price,
+                new_fee,
+                new_as_new,
+                round(new_realized, 2),
                 reason.strip() if reason is not None else row["reason"],
                 emotion if emotion is not None else row["emotion"],
                 lesson.strip() if lesson is not None else row["lesson"],
                 tx_id,
             ),
         )
+
+        # Reconcile account cash delta
+        acc = conn.execute("SELECT cash_balance FROM accounts WHERE id = ?", (row["account_id"],)).fetchone()
+        if acc:
+            old_delta = _tx_cash_delta(act, float(row["amount"]), float(row["fee"]), int(row["as_new_principal"]))
+            new_delta = _tx_cash_delta(act, new_amount, new_fee, new_as_new)
+            cash = max(0.0, float(acc["cash_balance"]) + (new_delta - old_delta))
+            conn.execute("UPDATE accounts SET cash_balance=? WHERE id=?", (round(cash, 2), row["account_id"]))
+
+        # Chronologically replay holding shares, avg_cost, and realized_pnl
+        if hid and act in ("buy", "sell"):
+            _replay_holding_txs(conn, hid, opening_sh, opening_avg, validate_no_oversell=True)
+
         return dict(conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone())
 
 
 def delete_transaction(tx_id: int, rollback_position: bool = True) -> Dict[str, Any]:
-    """Delete a transaction and optionally reverse its impact on holding shares & account cash."""
+    """Delete a transaction and optionally reverse its impact on holding shares, avg_cost, & account cash."""
     with get_conn() as conn:
         tx = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
         if not tx:
             raise ValueError("交易记录不存在")
         d = dict(tx)
+        opening_sh, opening_avg = 0.0, 0.0
+        hid = d["holding_id"]
+        if rollback_position and hid and d["action"] in ("buy", "sell"):
+            h = conn.execute("SELECT shares, avg_cost FROM holdings WHERE id = ?", (hid,)).fetchone()
+            if h:
+                opening_sh, opening_avg = _detect_opening_balance(conn, hid, float(h["shares"]), float(h["avg_cost"]))
+
+        conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+
         if rollback_position:
             acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (d["account_id"],)).fetchone()
             if acc:
-                cash = float(acc["cash_balance"])
-                amt = float(d["amount"])
-                fee = float(d["fee"])
-                act = d["action"]
-                if act in ("deposit", "dividend", "interest"):
-                    cash = max(0.0, cash - amt)
-                elif act == "withdraw":
-                    cash += amt
-                elif act == "buy" and not d["as_new_principal"]:
-                    cash += amt + fee
-                elif act == "sell":
-                    cash = max(0.0, cash - max(0.0, amt - fee))
+                old_delta = _tx_cash_delta(d["action"], float(d["amount"]), float(d["fee"]), int(d["as_new_principal"]))
+                cash = max(0.0, float(acc["cash_balance"]) - old_delta)
                 conn.execute("UPDATE accounts SET cash_balance=? WHERE id=?", (round(cash, 2), d["account_id"]))
-            if d["holding_id"] and d["action"] in ("buy", "sell"):
-                h = conn.execute("SELECT * FROM holdings WHERE id = ?", (d["holding_id"],)).fetchone()
+            if hid and d["action"] in ("buy", "sell"):
+                h = conn.execute("SELECT id FROM holdings WHERE id = ?", (hid,)).fetchone()
                 if h:
-                    cur_s = float(h["shares"])
-                    sh = float(d["shares"])
-                    new_s = max(0.0, cur_s - sh) if d["action"] == "buy" else (cur_s + sh)
-                    conn.execute(
-                        "UPDATE holdings SET shares=?, updated_at=datetime('now', 'localtime') WHERE id=?",
-                        (round(new_s, 6), d["holding_id"]),
-                    )
-        conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+                    _replay_holding_txs(conn, hid, opening_sh, opening_avg, validate_no_oversell=True)
         return d
 
 
@@ -1267,7 +1431,7 @@ def record_transaction(
     fee: float = 0.0,
     as_new_principal: bool = False,
     reason: str = "",
-    emotion: str = "calm",
+    emotion: str = "",
     lesson: str = "",
     import_source: str = "manual",
 ) -> Dict[str, Any]:
@@ -1285,6 +1449,7 @@ def record_transaction(
         realized_pnl = 0.0
         new_cash = float(acc["cash_balance"])
         effective_new_principal = 0
+        opening_sh, opening_avg = 0.0, 0.0
 
         if action == "deposit":
             new_cash += amount
@@ -1301,28 +1466,22 @@ def record_transaction(
             h = conn.execute("SELECT * FROM holdings WHERE id = ?", (holding_id,)).fetchone()
             if not h:
                 raise ValueError("持仓标的不存在")
+            both_supplied = shares > 0 and price > 0
             if shares <= 0 and price > 0:
                 shares = amount / price
             elif price <= 0 and shares > 0:
                 price = amount / shares
             if shares <= 0 or price <= 0:
                 raise ValueError("买入时份额(或克数)与单价必须大于 0")
+            if both_supplied:
+                _validate_amount_shares_price("buy", amount, shares, price)
 
-            old_shares = float(h["shares"])
-            old_avg = float(h["avg_cost"])
-            total_cost = old_shares * old_avg + amount + fee
-            new_shares = old_shares + shares
-            new_avg = total_cost / new_shares if new_shares > 0 else 0.0
+            opening_sh, opening_avg = _detect_opening_balance(conn, holding_id, float(h["shares"]), float(h["avg_cost"]))
             new_cur_price = float(h["current_price"]) if float(h["current_price"]) > 0 else price
             new_prev_price = float(h["prev_price"]) if float(h["prev_price"]) > 0 else new_cur_price
-
             conn.execute(
-                """
-                UPDATE holdings
-                SET shares=?, avg_cost=?, current_price=?, prev_price=?, updated_at=datetime('now', 'localtime')
-                WHERE id=?
-                """,
-                (round(new_shares, 6), round(new_avg, 6), new_cur_price, new_prev_price, holding_id),
+                "UPDATE holdings SET current_price=?, prev_price=? WHERE id=?",
+                (new_cur_price, new_prev_price, holding_id),
             )
             if as_new_principal:
                 effective_new_principal = 1
@@ -1334,28 +1493,20 @@ def record_transaction(
             h = conn.execute("SELECT * FROM holdings WHERE id = ?", (holding_id,)).fetchone()
             if not h:
                 raise ValueError("持仓标的不存在")
+            old_shares = float(h["shares"])
+            if old_shares <= 1e-6:
+                raise ValueError("当前持仓份额为 0，无法卖出")
+            both_supplied = shares > 0 and price > 0
             if shares <= 0 and price > 0:
                 shares = amount / price
             elif price <= 0 and shares > 0:
                 price = amount / shares
             if shares <= 0 or price <= 0:
                 raise ValueError("卖出时份额与成交单价必须有效")
+            if both_supplied:
+                _validate_amount_shares_price("sell", amount, shares, price)
 
-            old_shares = float(h["shares"])
-            old_avg = float(h["avg_cost"])
-            sell_shares = min(old_shares, shares) if old_shares > 0 else shares
-            new_shares = max(0.0, old_shares - sell_shares)
-            realized_pnl = (amount - fee) - (sell_shares * old_avg)
-            new_avg = old_avg if new_shares > 1e-6 else 0.0
-
-            conn.execute(
-                """
-                UPDATE holdings
-                SET shares=?, avg_cost=?, updated_at=datetime('now', 'localtime')
-                WHERE id=?
-                """,
-                (round(new_shares, 6), round(new_avg, 6), holding_id),
-            )
+            opening_sh, opening_avg = _detect_opening_balance(conn, holding_id, old_shares, float(h["avg_cost"]))
             new_cash += max(0.0, amount - fee)
 
         conn.execute("UPDATE accounts SET cash_balance=? WHERE id=?", (round(new_cash, 2), account_id))
@@ -1378,12 +1529,15 @@ def record_transaction(
                 effective_new_principal,
                 round(realized_pnl, 2),
                 reason.strip(),
-                emotion,
+                (emotion or "").strip(),
                 lesson.strip(),
                 (import_source or "manual").strip(),
             ),
         )
-        return dict(conn.execute("SELECT * FROM transactions WHERE id = ?", (cur.lastrowid,)).fetchone())
+        tx_id = cur.lastrowid
+        if holding_id and action in ("buy", "sell"):
+            _replay_holding_txs(conn, holding_id, opening_sh, opening_avg, validate_no_oversell=True)
+        return dict(conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone())
 
 
 def update_transaction_lesson(tx_id: int, lesson: str, reason: Optional[str] = None, emotion: Optional[str] = None) -> Dict[str, Any]:
@@ -1655,7 +1809,7 @@ def create_draft(d: Dict[str, Any]) -> Dict[str, Any]:
                 float(d.get("fee") or 0.0),
                 1 if d.get("as_new_principal", True) else 0,
                 (d.get("reason") or "").strip(),
-                d.get("emotion") or "calm",
+                (d.get("emotion") or "").strip(),
                 (d.get("raw_note") or "").strip(),
             ),
         )
@@ -1671,9 +1825,15 @@ def approve_draft(draft_id: int, overrides: Optional[Dict[str, Any]] = None) -> 
             raise ValueError("该草稿已处理")
         d = dict(row)
     if overrides:
+        amt_changed = overrides.get("amount") is not None and abs(float(overrides["amount"]) - float(d["amount"] or 0)) > 1e-6
+        price_changed = overrides.get("price") is not None and abs(float(overrides["price"]) - float(d["price"] or 0)) > 1e-6
+        has_shares_override = overrides.get("shares") is not None and float(overrides["shares"]) > 0
         for k, v in overrides.items():
             if v is not None:
                 d[k] = v
+        # If user adjusted amount/price in the confirm modal without overriding shares, recalculate shares cleanly
+        if (amt_changed or price_changed) and not has_shares_override and float(d.get("price") or 0) > 0:
+            d["shares"] = 0.0
 
     acc_id = get_or_create_account_by_name(d["account_name"])
     holding_id = None
@@ -1681,18 +1841,28 @@ def approve_draft(draft_id: int, overrides: Optional[Dict[str, Any]] = None) -> 
         code = (d["holding_code"] or d["holding_name"]).strip().upper()
         if not code:
             raise ValueError("买入/卖出草稿必须填写标的代码或名称")
-        h = create_or_get_holding(
-            code=code,
-            name=d["holding_name"] or code,
-            category=d["category"],
-            sector=d["sector"],
-            market=d["market"],
-            account_id=acc_id,
-            unit_label=d["unit_label"],
-            current_price=float(d["price"] or 0.0),
-            thesis="",
-        )
-        holding_id = h["id"]
+        if d["action"] == "sell":
+            with get_conn() as conn:
+                existing_h = conn.execute(
+                    "SELECT id FROM holdings WHERE account_id = ? AND code = ?",
+                    (acc_id, code),
+                ).fetchone()
+            if not existing_h:
+                raise ValueError(f"该账户下未找到可卖出的持仓标的: {code}")
+            holding_id = int(existing_h["id"])
+        else:
+            h = create_or_get_holding(
+                code=code,
+                name=d["holding_name"] or code,
+                category=d["category"],
+                sector=d["sector"],
+                market=d["market"],
+                account_id=acc_id,
+                unit_label=d["unit_label"],
+                current_price=float(d["price"] or 0.0),
+                thesis="",
+            )
+            holding_id = h["id"]
 
     tx = record_transaction(
         trade_date=d["trade_date"],
@@ -1705,7 +1875,7 @@ def approve_draft(draft_id: int, overrides: Optional[Dict[str, Any]] = None) -> 
         fee=float(d["fee"] or 0.0),
         as_new_principal=bool(d["as_new_principal"]),
         reason=(d["reason"] or "").strip(),
-        emotion=d["emotion"] or "calm",
+        emotion=(d.get("emotion") or "").strip(),
         import_source=(d["source"] or "ocr_import").strip(),
     )
     with get_conn() as conn:

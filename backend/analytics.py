@@ -28,6 +28,8 @@ EMOTION_LABELS = {
     "greedy": "贪婪加码",
 }
 
+_WIDE_INDEX_EXEMPT_SECTORS = ("现金固收", "宽基大盘", "大盘宽基", "成长宽基(双创)")
+
 
 def _compute_xirr(cashflows: List[Tuple[date, float]], min_days: int = 90) -> Optional[float]:
     if len(cashflows) < 2:
@@ -137,7 +139,7 @@ def simulate_incremental_rebalance(new_cash: float) -> Dict[str, Any]:
         "future_total": round(future_total, 2),
         "plan": plan,
         "overweight_sectors": [
-            s for s in summary["sector_exposure"] if s["pct"] > summary["single_sector_max_pct"] and s["sector"] not in ("现金固收", "宽基大盘")
+            s for s in summary["sector_exposure"] if s["pct"] > summary["single_sector_max_pct"] and s["sector"] not in _WIDE_INDEX_EXEMPT_SECTORS
         ],
     }
 
@@ -161,11 +163,17 @@ def compute_portfolio_summary() -> Dict[str, Any]:
     day_profit = round(sum(h["day_pnl"] for h in holdings), 2)
 
     net_principal = 0.0
+    total_buy_in = 0.0
+    total_sell_out = 0.0
+    total_div_out = 0.0
+    running_invested = 0.0
+    peak_net_invested = 0.0
     cashflows: List[Tuple[date, float]] = []
     realized_profit_total = 0.0
     emotion_stats: Dict[str, Dict[str, Any]] = {}
 
-    for t in txs:
+    txs_chrono = sorted(txs, key=lambda x: (str(x.get("trade_date") or ""), int(x.get("id") or 0)))
+    for t in txs_chrono:
         act = t["action"]
         amt = float(t["amount"])
         fee = float(t["fee"])
@@ -174,42 +182,77 @@ def compute_portfolio_summary() -> Dict[str, Any]:
         except ValueError:
             d_obj = date.today()
 
-        if act == "deposit":
-            net_principal += amt
-            cashflows.append((d_obj, -amt))
-        elif act == "withdraw":
-            net_principal -= amt
-            cashflows.append((d_obj, amt))
-        elif act == "buy" and int(t["as_new_principal"]) == 1:
-            net_principal += amt + fee
-            cashflows.append((d_obj, -(amt + fee)))
+        if track_cash:
+            if act == "deposit":
+                net_principal += amt
+                cashflows.append((d_obj, -amt))
+            elif act == "withdraw":
+                net_principal -= amt
+                cashflows.append((d_obj, amt))
+            elif act == "buy" and int(t["as_new_principal"]) == 1:
+                net_principal += amt + fee
+                cashflows.append((d_obj, -(amt + fee)))
+        else:
+            # When idle cash is excluded, track holdings-level money in/out so sells & dividends don't distort PnL/XIRR
+            if act == "buy":
+                outflow = amt + fee
+                total_buy_in += outflow
+                running_invested += outflow
+                if running_invested > peak_net_invested:
+                    peak_net_invested = running_invested
+                cashflows.append((d_obj, -outflow))
+            elif act == "sell":
+                inflow = max(0.0, amt - fee)
+                total_sell_out += inflow
+                running_invested = max(0.0, running_invested - inflow)
+                cashflows.append((d_obj, inflow))
+            elif act == "dividend" or (act == "interest" and t.get("holding_id") is not None):
+                total_div_out += amt
+                cashflows.append((d_obj, amt))
 
         if act in ("sell", "dividend", "interest"):
             realized_profit_total += float(t["realized_pnl"])
 
         if act in ("buy", "sell"):
-            emo = t["emotion"] or "calm"
-            bucket = emotion_stats.setdefault(
-                emo,
-                {
-                    "emotion": emo,
-                    "label": EMOTION_LABELS.get(emo, emo),
-                    "count": 0,
-                    "buy_amount": 0.0,
-                    "sell_amount": 0.0,
-                    "realized_pnl": 0.0,
-                },
-            )
-            bucket["count"] += 1
-            if act == "buy":
-                bucket["buy_amount"] = round(bucket["buy_amount"] + amt, 2)
-            else:
-                bucket["sell_amount"] = round(bucket["sell_amount"] + amt, 2)
-                bucket["realized_pnl"] = round(bucket["realized_pnl"] + float(t["realized_pnl"]), 2)
+            emo = (t.get("emotion") or "").strip()
+            if emo:
+                bucket = emotion_stats.setdefault(
+                    emo,
+                    {
+                        "emotion": emo,
+                        "label": EMOTION_LABELS.get(emo, emo),
+                        "count": 0,
+                        "buy_amount": 0.0,
+                        "sell_amount": 0.0,
+                        "realized_pnl": 0.0,
+                    },
+                )
+                bucket["count"] += 1
+                if act == "buy":
+                    bucket["buy_amount"] = round(bucket["buy_amount"] + amt, 2)
+                else:
+                    bucket["sell_amount"] = round(bucket["sell_amount"] + amt, 2)
+                    bucket["realized_pnl"] = round(bucket["realized_pnl"] + float(t["realized_pnl"]), 2)
 
-    net_principal = round(max(0.0, net_principal), 2)
-    total_profit = round(total_assets - net_principal, 2)
-    total_return_pct = round((total_profit / net_principal * 100.0), 2) if net_principal > 0 else 0.0
+    if track_cash:
+        net_principal = round(max(0.0, net_principal), 2)
+        total_profit = round(total_assets - net_principal, 2)
+        total_return_pct = round((total_profit / net_principal * 100.0), 2) if net_principal > 0 else 0.0
+    else:
+        if total_buy_in > 0:
+            net_principal = round(max(0.0, total_buy_in - total_sell_out), 2)
+            total_profit = round(total_holdings_mv + total_sell_out + total_div_out - total_buy_in, 2)
+            denom = max(net_principal, peak_net_invested)
+            total_return_pct = round((total_profit / denom * 100.0), 2) if denom > 0 else 0.0
+        elif total_holdings_mv > 0:
+            # Fallback for manually created holdings with no buy transactions yet
+            net_principal = round(sum(h["cost_value"] for h in holdings), 2)
+            total_profit = round(total_holdings_mv - net_principal, 2)
+            total_return_pct = round((total_profit / net_principal * 100.0), 2) if net_principal > 0 else 0.0
+        else:
+            net_principal = 0.0
+            total_profit = 0.0
+            total_return_pct = 0.0
     holding_span_days = 0
     if cashflows:
         earliest_cf = min(d for d, _ in cashflows)
@@ -270,7 +313,7 @@ def compute_portfolio_summary() -> Dict[str, Any]:
     sector_exposure = []
     for sec, node in sorted(sector_map.items(), key=lambda kv: kv[1]["value"], reverse=True):
         pct = round((node["value"] / total_assets * 100.0), 2) if total_assets > 0 else 0.0
-        is_theme_over = sec not in ("现金固收", "宽基大盘", "大盘宽基") and pct > single_sector_max
+        is_theme_over = sec not in _WIDE_INDEX_EXEMPT_SECTORS and pct > single_sector_max
         sector_exposure.append(
             {
                 "sector": sec,
@@ -308,6 +351,15 @@ def compute_portfolio_summary() -> Dict[str, Any]:
                 "detail": f"当前宽基+行业基金占比 {equity_ratio}%，高于设定上限 {risk_limit}%，建议下笔新钱优先补固收或黄金。",
             }
         )
+    for b in allocation_breakdown:
+        if total_assets > 0 and b["max_pct"] > 0 and b["actual_pct"] > b["max_pct"]:
+            alerts.append(
+                {
+                    "level": "warning",
+                    "title": f"大类资产【{b['label']}】占比超限",
+                    "detail": f"当前占比 {b['actual_pct']}%，超过设定上限 {b['max_pct']}%（目标 {b['target_pct']}%），建议后续增量资金向低配大类倾斜。",
+                }
+            )
     for sec_item in sector_exposure:
         if sec_item["over_limit"]:
             alerts.append(
@@ -383,7 +435,7 @@ def compute_portfolio_summary() -> Dict[str, Any]:
     }
 
 
-def _principal_as_of(txs: List[Dict[str, Any]], as_of_date: str) -> float:
+def _principal_as_of(txs: List[Dict[str, Any]], as_of_date: str, track_cash: bool = False) -> float:
     net_p = 0.0
     for t in txs:
         td = str(t.get("trade_date") or "")[:10]
@@ -392,12 +444,18 @@ def _principal_as_of(txs: List[Dict[str, Any]], as_of_date: str) -> float:
         act = t["action"]
         amt = float(t["amount"])
         fee = float(t["fee"])
-        if act == "deposit":
-            net_p += amt
-        elif act == "withdraw":
-            net_p -= amt
-        elif act == "buy" and int(t["as_new_principal"]) == 1:
-            net_p += amt + fee
+        if track_cash:
+            if act == "deposit":
+                net_p += amt
+            elif act == "withdraw":
+                net_p -= amt
+            elif act == "buy" and int(t["as_new_principal"]) == 1:
+                net_p += amt + fee
+        else:
+            if act == "buy":
+                net_p += amt + fee
+            elif act == "sell":
+                net_p -= max(0.0, amt - fee)
     return round(max(0.0, net_p), 2)
 
 
@@ -424,7 +482,7 @@ def record_today_snapshot() -> Dict[str, Any]:
         prev_p_chain = 0.0
         for row in hist_rows:
             s_date = row["snap_date"]
-            true_p = _principal_as_of(txs, s_date)
+            true_p = _principal_as_of(txs, s_date, track_cash=bool(summary.get("track_cash", False)))
             stored_p = round(float(row["net_principal"]), 2)
             adj_assets = round(float(row["total_assets"]) + (true_p - stored_p), 2)
             adj_profit = round(adj_assets - true_p, 2)

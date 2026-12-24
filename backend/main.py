@@ -290,7 +290,7 @@ class TransactionReq(BaseModel):
     fee: float = 0.0
     as_new_principal: bool = True
     reason: str = ""
-    emotion: str = "calm"
+    emotion: str = ""
     lesson: str = ""
 
 
@@ -360,7 +360,9 @@ class WatchlistPromoteReq(BaseModel):
     amount: float
     price: float
     as_new_principal: bool = True
-    reason: str = "完成研学与排雷闯关，小额试水建仓"
+    reason: str = ""
+    checklist_confirmed: bool = False
+    skip_risk_check: bool = False
 
 
 class DraftItemReq(BaseModel):
@@ -380,7 +382,7 @@ class DraftItemReq(BaseModel):
     fee: float = 0.0
     as_new_principal: bool = True
     reason: str = ""
-    emotion: str = "calm"
+    emotion: str = ""
     raw_note: str = ""
 
 
@@ -481,8 +483,11 @@ def _enrich_holdings_intraday(items: List[Dict[str, Any]]) -> List[Dict[str, Any
             est_pct = float(est["est_day_pct"])
             mv = float(h.get("market_value") or 0)
             cp = float(h.get("current_price") or 0)
+            sh = float(h.get("shares") or 0)
+            today_buy = float(h.get("today_buy_shares") or 0)
+            eligible_mv = max(0.0, sh - today_buy) * cp if cp > 0 else mv
             h["est_day_pct"] = est_pct
-            h["est_day_pnl"] = round(mv * est_pct / 100.0, 2)
+            h["est_day_pnl"] = round(eligible_mv * est_pct / 100.0, 2)
             h["est_price"] = round(cp * (1.0 + est_pct / 100.0), 4) if cp > 0 else 0.0
             h["est_source"] = est["est_source"]
             h["est_updated_at"] = est["est_updated_at"]
@@ -801,10 +806,13 @@ def api_patch_holding(holding_id: int, req: HoldingPatchReq) -> Dict[str, Any]:
 
 
 @app.delete("/api/holdings/{holding_id}", dependencies=[Depends(require_auth)])
-def api_delete_holding(holding_id: int) -> Dict[str, Any]:
-    delete_holding(holding_id)
-    record_today_snapshot()
-    return {"ok": True}
+def api_delete_holding(holding_id: int, force: bool = False) -> Dict[str, Any]:
+    try:
+        delete_holding(holding_id, force=force)
+        record_today_snapshot()
+        return {"ok": True}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.delete("/api/accounts/{account_id}", dependencies=[Depends(require_auth)])
@@ -1080,6 +1088,12 @@ def api_watchlist_promote(item_id: int, req: WatchlistPromoteReq) -> Dict[str, A
     if not items:
         raise HTTPException(status_code=404, detail="观察池条目不存在")
     w = items[0]
+    code_digits = "".join(ch for ch in str(w.get("code") or "") if ch.isdigit())
+    if not req.skip_risk_check:
+        if len(code_digits) == 6 and not w.get("step_risk_checked"):
+            raise HTTPException(status_code=400, detail="请先在观察池点击「近1年历史回撤体检」完成排雷后再建仓")
+        if not req.checklist_confirmed:
+            raise HTTPException(status_code=400, detail="请先确认进场前风控 3 条试水纪律")
     code = w["code"] or f"SEC_{item_id}"
     h = create_or_get_holding(
         code=code,
@@ -1099,8 +1113,8 @@ def api_watchlist_promote(item_id: int, req: WatchlistPromoteReq) -> Dict[str, A
         holding_id=h["id"],
         price=req.price,
         as_new_principal=req.as_new_principal,
-        reason=req.reason,
-        emotion="calm",
+        reason=(req.reason or "").strip(),
+        emotion="",
     )
     update_watchlist_item(item_id, {"status": "entered", "step_checklist_done": 1})
     record_today_snapshot()
@@ -1360,7 +1374,7 @@ def api_ai_import_json(req: ExternalJsonImportReq) -> Dict[str, Any]:
             detail="JSON 格式有效，但未找到可导入字段（支持 watchlist / knowledge_cards / learning_log / drafts）",
         )
 
-    create_db_backup(reason="external_ai_import")
+    create_db_backup(tag="external_ai_import")
 
     existing_wl = list_watchlist()
     imported_wl: List[Dict[str, Any]] = []
@@ -1457,27 +1471,41 @@ def api_ai_import_json(req: ExternalJsonImportReq) -> Dict[str, Any]:
 
     imported_drafts: List[Dict[str, Any]] = []
     for raw in draft_items:
-        asset_name = str(raw.get("asset_name") or raw.get("name") or "").strip()
+        holding_name = str(raw.get("holding_name") or raw.get("asset_name") or raw.get("name") or "").strip()
+        holding_code = str(raw.get("holding_code") or raw.get("asset_code") or raw.get("code") or "").strip().upper()
         amount = float(raw.get("amount") or 0)
-        if not asset_name or amount <= 0:
+        if (not holding_name and not holding_code) or amount <= 0:
             continue
         d = create_draft(
             {
                 "account_name": str(raw.get("account_name") or "天天基金"),
-                "asset_code": str(raw.get("asset_code") or raw.get("code") or "").strip().upper(),
-                "asset_name": asset_name,
-                "tx_type": str(raw.get("tx_type") or "buy"),
-                "tx_date": str(raw.get("tx_date") or date.today().isoformat()),
+                "holding_code": holding_code,
+                "holding_name": holding_name or holding_code,
+                "action": str(raw.get("action") or raw.get("tx_type") or "buy").strip().lower(),
+                "trade_date": str(raw.get("trade_date") or raw.get("tx_date") or date.today().isoformat()),
                 "amount": amount,
                 "shares": float(raw.get("shares") or 0),
                 "price": float(raw.get("price") or 0),
+                "fee": float(raw.get("fee") or 0),
                 "category": str(raw.get("category") or "sector_theme"),
                 "sector": str(raw.get("sector") or ""),
-                "note": str(raw.get("note") or "外部AI建议草稿"),
+                "market": str(raw.get("market") or "cn_fund"),
+                "unit_label": str(raw.get("unit_label") or "份"),
+                "as_new_principal": bool(raw.get("as_new_principal", True)),
+                "reason": str(raw.get("reason") or "").strip(),
+                "emotion": "",
+                "raw_note": str(raw.get("raw_note") or raw.get("note") or "外部AI建议草稿").strip(),
                 "source": "external_ai",
             }
         )
-        imported_drafts.append({"id": d["id"], "asset_name": d["asset_name"], "amount": d["amount"]})
+        imported_drafts.append(
+            {
+                "id": d["id"],
+                "holding_name": d["holding_name"],
+                "asset_name": d["holding_name"],
+                "amount": d["amount"],
+            }
+        )
 
     parts = []
     if imported_wl:

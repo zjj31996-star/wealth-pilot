@@ -986,7 +986,7 @@ window.openPromoteWatchlist = (id) => {
     try {
       await api(`/api/watchlist/${id}/promote`, {
         method: "POST",
-        body: JSON.stringify({ account_id: Number(fd.get("account_id")), amount: Number(fd.get("amount")), price: Number(fd.get("price")), as_new_principal: true }),
+        body: JSON.stringify({ account_id: Number(fd.get("account_id")), amount: Number(fd.get("amount")), price: Number(fd.get("price")), as_new_principal: true, checklist_confirmed: true }),
       });
       closeModal();
       toast("已转为正式持仓");
@@ -1152,8 +1152,10 @@ window.openEditHolding = (id) => {
 
 window.deleteHoldingItem = async (id) => {
   if (!confirm("确定从仓库删除这只持仓标的吗？")) return;
-  await api(`/api/holdings/${id}`, { method: "DELETE" });
-  closeModal(); toast("已删除持仓"); await refreshAll();
+  try {
+    await api(`/api/holdings/${id}`, { method: "DELETE" });
+    closeModal(); toast("已删除持仓"); await refreshAll();
+  } catch (err) { toast(err.message); }
 };
 
 // ---------- TAB 3: Record & AI Draft Box ----------
@@ -1230,10 +1232,11 @@ function renderRecord() {
           <button type="button" class="seg-btn active" data-act="buy" onclick="pickAction('buy')">买入定投</button>
           <button type="button" class="seg-btn" data-act="sell" onclick="pickAction('sell')">卖出减仓</button>
           <button type="button" class="seg-btn" data-act="deposit" onclick="pickAction('deposit')">转入本金</button>
+          <button type="button" class="seg-btn" data-act="withdraw" onclick="pickAction('withdraw')">转出资金</button>
           <button type="button" class="seg-btn" data-act="dividend" onclick="pickAction('dividend')">分红利息</button>
         </div>
         <input type="hidden" name="action" id="txAction" value="buy" />
-        <input type="hidden" name="emotion" id="txEmotion" value="calm" />
+        <input type="hidden" name="emotion" id="txEmotion" value="" />
 
         <div class="form-row">
           <div class="form-group"><label>日期</label><input type="date" name="trade_date" value="${today}" required /></div>
@@ -1262,13 +1265,13 @@ function renderRecord() {
         </div>
 
         <div class="form-row">
-          <div class="form-group"><label>总金额 (¥)</label><input type="number" step="0.01" id="txAmount" name="amount" placeholder="如 1000" required /></div>
+          <div class="form-group"><label id="txAmountLabel">成交金额 (¥，不含手续费)</label><input type="number" step="0.01" id="txAmount" name="amount" placeholder="如 1000" required /></div>
           <div class="form-group" id="priceWrap"><label>成交单价</label><input type="number" step="0.0001" id="txPrice" name="price" placeholder="自动算份额" /></div>
         </div>
 
         <div class="form-row" id="extraBuyRow">
-          <div class="form-group"><label>手续费 (¥)</label><input type="number" step="0.01" name="fee" value="0" /></div>
-          <div class="form-group"><label>资金来源</label><select name="as_new_principal"><option value="1">新投入资金（计入新增本金）</option><option value="0">从账户闲置现金扣款</option></select></div>
+          <div class="form-group"><label>手续费 (¥，另计)</label><input type="number" step="0.01" name="fee" value="0" /></div>
+          <div class="form-group" id="principalSourceWrap"><label>资金来源</label><select name="as_new_principal"><option value="1">新投入资金（计入新增本金）</option><option value="0">从账户闲置现金扣款</option></select></div>
         </div>
 
         <div class="form-group"><label>备注（选填）</label><textarea name="reason" rows="2" placeholder="选填，不填则留空"></textarea></div>
@@ -1292,7 +1295,19 @@ window.pickAction = (act) => {
   const needsH = act === "buy" || act === "sell";
   document.getElementById("holdingSection").classList.toggle("hidden", !needsH);
   document.getElementById("priceWrap").classList.toggle("hidden", !needsH);
-  document.getElementById("extraBuyRow").classList.toggle("hidden", act !== "buy");
+  document.getElementById("extraBuyRow").classList.toggle("hidden", !needsH);
+  const srcWrap = document.getElementById("principalSourceWrap");
+  if (srcWrap) srcWrap.classList.toggle("hidden", act !== "buy");
+  const amtLbl = document.getElementById("txAmountLabel");
+  if (amtLbl) {
+    amtLbl.textContent = act === "buy"
+      ? "成交金额 (¥，不含手续费)"
+      : act === "sell"
+        ? "卖出成交金额 (¥，扣费前)"
+        : act === "withdraw"
+          ? "转出金额 (¥)"
+          : "金额 (¥)";
+  }
   toggleInlineHolding();
 };
 window.toggleInlineHolding = () => {
@@ -1336,7 +1351,7 @@ async function submitTransaction(e) {
         holding_category: fd.get("holding_category") || "broad_index", holding_sector: fd.get("holding_sector") || "宽基大盘",
         holding_market: fd.get("holding_market") || "cn_fund", price: Number(fd.get("price") || 0),
         fee: Number(fd.get("fee") || 0), as_new_principal: fd.get("as_new_principal") === "1",
-        reason: fd.get("reason") || "", emotion: fd.get("emotion") || "calm",
+        reason: fd.get("reason") || "", emotion: fd.get("emotion") || "",
       }),
     });
     toast("已入账");
@@ -1390,6 +1405,7 @@ window.rejectDraftItem = async (id) => {
 window.openEditTxModal = (txId) => {
   const t = state.transactions.find((x) => x.id === txId);
   if (!t) return;
+  const isTrade = t.action === "buy" || t.action === "sell";
   openModal(
     `编辑流水 · ${t.trade_date}`,
     `<form id="editTxForm">
@@ -1397,9 +1413,13 @@ window.openEditTxModal = (txId) => {
         <div class="form-group"><label>日期</label><input type="date" name="trade_date" value="${t.trade_date}" required /></div>
         <div class="form-group"><label>金额 (¥)</label><input type="number" step="0.01" name="amount" value="${t.amount}" required /></div>
       </div>
+      ${isTrade ? `<div class="form-row">
+        <div class="form-group"><label>成交单价（修改金额/单价会自动重算份额与均价）</label><input type="number" step="0.0001" name="price" value="${t.price}" required /></div>
+        <div class="form-group"><label>手续费 (¥)</label><input type="number" step="0.01" name="fee" value="${t.fee || 0}" /></div>
+      </div>` : ""}
       <div class="form-group"><label>备注（选填）</label><textarea name="reason" rows="2" placeholder="选填，不填则留空">${esc(t.reason)}</textarea></div>
       <div class="form-row">
-        <button type="submit" class="btn">保存修改</button>
+        <button type="submit" class="btn">保存并重算账本</button>
         <button type="button" class="btn btn-danger-soft" onclick="deleteTxItem(${t.id})">删除并回滚</button>
       </div>
     </form>`
@@ -1407,18 +1427,31 @@ window.openEditTxModal = (txId) => {
   document.getElementById("editTxForm").onsubmit = async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    await api(`/api/transactions/${txId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ trade_date: fd.get("trade_date"), amount: Number(fd.get("amount")), reason: fd.get("reason") }),
-    });
-    closeModal(); toast("流水已更新"); await refreshAll();
+    const payload = {
+      trade_date: fd.get("trade_date"),
+      amount: Number(fd.get("amount")),
+      reason: fd.get("reason"),
+    };
+    if (isTrade) {
+      payload.price = Number(fd.get("price"));
+      payload.fee = Number(fd.get("fee") || 0);
+    }
+    try {
+      await api(`/api/transactions/${txId}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      closeModal(); toast("流水已更新并重算持仓"); await refreshAll();
+    } catch (err) { toast(err.message); }
   };
 };
 
 window.deleteTxItem = async (txId) => {
-  if (!confirm("确定删除这笔流水并自动回滚份额/现金吗？")) return;
-  await api(`/api/transactions/${txId}?rollback=true`, { method: "DELETE" });
-  closeModal(); toast("已删除并回滚"); await refreshAll();
+  if (!confirm("确定删除这笔流水并自动重算份额、成本与现金吗？")) return;
+  try {
+    await api(`/api/transactions/${txId}?rollback=true`, { method: "DELETE" });
+    closeModal(); toast("已删除并重算账本"); await refreshAll();
+  } catch (err) { toast(err.message); }
 };
 
 // ---------- TAB 4: AI Chat, Academy & Portfolio Review ----------
@@ -2209,7 +2242,8 @@ function renderSettings() {
       <div class="form-group">
         <label>小豆自动化 API Key（Header: X-API-Key）</label>
         <div class="inline-input-btn">
-          <input type="text" readonly value="${esc(st.api_key)}" id="apiKeyInput" />
+          <input type="password" readonly value="${esc(st.api_key)}" id="apiKeyInput" />
+          <button type="button" class="btn btn-sm btn-ghost" onclick="toggleApiKeyVis(this)">显示</button>
           <button type="button" class="btn btn-sm btn-ghost" onclick="copyApiKey()">复制</button>
         </div>
       </div>
@@ -2544,6 +2578,13 @@ window.saveAllocations = async () => {
   });
   await api("/api/allocations", { method: "PUT", body: JSON.stringify({ items: Object.values(map) }) });
   state.rebalanceSim = null; toast("目标配比已保存"); await refreshAll();
+};
+window.toggleApiKeyVis = (btn) => {
+  const inp = document.getElementById("apiKeyInput");
+  if (!inp) return;
+  const show = inp.type === "password";
+  inp.type = show ? "text" : "password";
+  if (btn) btn.textContent = show ? "隐藏" : "显示";
 };
 window.copyApiKey = async () => { await navigator.clipboard.writeText(document.getElementById("apiKeyInput").value); toast("API Key 已复制"); };
 window.loadDemo = async () => { await api("/api/demo/load", { method: "POST" }); state.rebalanceSim = null; toast("已加载演示成长仓库"); await refreshAll(); switchTab("overview"); };
