@@ -485,8 +485,8 @@ function renderOverview() {
                   const spk = renderMiniSparkSvg(getSparkPoints(sec), sec.change_pct, "ov_s_" + idx, 24);
                   return `<div class="index-tile sector-curve-tile" onclick="openAssetTrendModal('${esc(sec.symbol)}', '1d', false, 'sectors')">
                     <div class="idx-name">${esc(sec.name)} <span class="muted" style="font-size:10px;">${esc(sec.symbol)}</span></div>
-                    <div class="idx-price num">${Number(sec.price).toLocaleString("en-US", { minimumFractionDigits: 3, maximumFractionDigits: 3 })} <span class="muted" style="font-size:10px; font-weight:500;">元</span></div>
-                    <div class="idx-chg num ${cls}">${sign}${sec.change_pct.toFixed(2)}% · ${sign}${Number(sec.change || 0).toFixed(3)}</div>
+                    <div class="idx-price num ${cls}">${sign}${sec.change_pct.toFixed(2)}% <span class="muted" style="font-size:10px; font-weight:500;">今日</span></div>
+                    <div class="idx-chg num" data-sector-1m-slot="${esc(sec.symbol)}">${renderSector1mHtml(sec)}</div>
                     <div class="tile-spark-wrap" data-spark-slot="${esc(sec.symbol)}">${spk}</div>
                   </div>`;
                 })
@@ -3113,6 +3113,30 @@ function renderMiniSparkSvg(points, changePct, uid, height = 26) {
   </svg>`;
 }
 
+function getSector1mChangePct(item) {
+  const sym = item?.symbol;
+  if (!sym) return null;
+  const cached1m = state.trendCache?.[`${sym}:1m`]?.data;
+  if (cached1m && (cached1m.points || []).length >= 2 && Number.isFinite(Number(cached1m.change_pct))) {
+    return Number(cached1m.change_pct);
+  }
+  const pts = getSparkPoints(item);
+  if (pts.length >= 2 && Number(pts[0]) > 0) {
+    return Number((((Number(pts[pts.length - 1]) - Number(pts[0])) / Number(pts[0])) * 100).toFixed(2));
+  }
+  return null;
+}
+
+function renderSector1mHtml(item) {
+  const pct1m = getSector1mChangePct(item);
+  if (pct1m == null) {
+    return `<span class="muted">${esc(item?.etf_name || item?.symbol || "")}</span>`;
+  }
+  const cls = colorClass(pct1m);
+  const sign = pct1m > 0 ? "+" : "";
+  return `<span class="muted">近1月</span> <span class="${cls}" style="font-weight:700;">${sign}${pct1m.toFixed(2)}%</span>`;
+}
+
 function paintDomSparkSlots(symbol) {
   const live = findLiveCommodityItem(symbol);
   if (!live) return;
@@ -3125,6 +3149,13 @@ function paintDomSparkSlots(symbol) {
       el.innerHTML = renderMiniSparkSvg(pts, live.change_pct, symbol + "_dom_" + (seq++), h);
     }
   });
+  if (live.isSector) {
+    document.querySelectorAll("[data-sector-1m-slot]").forEach((el) => {
+      if (el.dataset.sector1mSlot === symbol) {
+        el.innerHTML = renderSector1mHtml(live);
+      }
+    });
+  }
 }
 
 let _sparkQueueRunning = false;
@@ -3189,7 +3220,7 @@ async function ensureCommoditySparksLoaded() {
   }
 }
 
-function renderLargeTrendChartHtml(trendData, dec) {
+function renderLargeTrendChartHtml(trendData, dec, pctMode = false) {
   const pts = (trendData?.points || []).filter((p) => Number(p?.price) > 0);
   if (pts.length < 2) {
     return `<div class="trend-empty-box muted">暂未获取到历史曲线数据</div>`;
@@ -3206,6 +3237,7 @@ function renderLargeTrendChartHtml(trendData, dec) {
   const isIntraday = trendData.range === "1d" || !!trendData.is_intraday;
   const prevClose = isIntraday && Number(trendData.prev_close) > 0 ? Number(trendData.prev_close) : null;
   const vals = pts.map((p) => Number(p.price));
+  const baseVal = prevClose != null ? prevClose : vals[0];
   const minV = prevClose != null ? Math.min(...vals, prevClose) : Math.min(...vals);
   const maxV = prevClose != null ? Math.max(...vals, prevClose) : Math.max(...vals);
   const midV = (minV + maxV) / 2;
@@ -3228,23 +3260,42 @@ function renderLargeTrendChartHtml(trendData, dec) {
   const areaD = "M " + coords.map((c) => `${c.x} ${c.y}`).join(" L ") + ` L ${last.x} ${baseY} L ${first.x} ${baseY} Z`;
 
   const fmtP = (v) => Number(v).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec });
+  const calcPct = (v) => (baseVal > 0 ? ((Number(v) - baseVal) / baseVal) * 100 : 0);
+  const fmtPct = (v) => {
+    const p = calcPct(v);
+    return `${p > 0 ? "+" : ""}${p.toFixed(2)}%`;
+  };
+  const fmtY = (v) => (pctMode ? fmtPct(v) : fmtP(v));
+
   const yTop = padT;
   const yMid = Number((padT + plotH / 2).toFixed(1));
   const yBot = baseY;
-  const prevCloseY = prevClose != null
-    ? Number((span > 0 ? padT + (1 - (prevClose - minV) / span) * plotH : padT + plotH / 2).toFixed(1))
+  const refVal = prevClose != null ? prevClose : (pctMode && minV < baseVal && maxV > baseVal ? baseVal : null);
+  const refY = refVal != null
+    ? Number((span > 0 ? padT + (1 - (refVal - minV) / span) * plotH : padT + plotH / 2).toFixed(1))
     : null;
+  const refLabel = prevClose != null
+    ? (pctMode ? "昨收 0.00%" : `昨收 ${fmtP(prevClose)}`)
+    : "起点 0.00%";
   const fmtAxis = (dtStr) => {
     const s = String(dtStr || "");
     if (isIntraday) return s.length >= 16 ? s.slice(11, 16) : s;
     return (trendData.range === "5y" || first.date.slice(0, 4) !== last.date.slice(0, 4)) ? s.slice(0, 7) : s.slice(5);
   };
 
+  const lastPct = calcPct(last.price);
+  const hoverValHtml = pctMode
+    ? `<span id="trendHoverVal" class="num ${colorClass(lastPct)}" style="font-weight:700;">${fmtPct(last.price)}</span>`
+    : `<span id="trendHoverVal" class="num" style="font-weight:700;">${fmtP(last.price)} ${esc(trendData.unit || "")}</span>`;
+  const hoverDateTxt = isIntraday
+    ? `${last.date.slice(5)}（${pctMode ? "较昨收" : "实时分时"}）`
+    : `${last.date}（${pctMode ? "相对起点" : "最新收盘"}）`;
+
   return `
     <div class="trend-chart-stage" id="trendChartStage">
       <div class="trend-hover-bar">
-        <span id="trendHoverDate" class="muted">${esc(isIntraday ? last.date.slice(5) + "（实时分时）" : last.date + "（最新收盘）")}</span>
-        <span id="trendHoverVal" class="num" style="font-weight:700;">${fmtP(last.price)} ${esc(trendData.unit || "")}</span>
+        <span id="trendHoverDate" class="muted">${esc(hoverDateTxt)}</span>
+        ${hoverValHtml}
       </div>
       <svg viewBox="0 0 ${w} ${h}" class="trend-detail-svg" id="trendDetailSvg">
         <defs>
@@ -3256,11 +3307,11 @@ function renderLargeTrendChartHtml(trendData, dec) {
         <line x1="${padL}" y1="${yTop}" x2="${w - padR}" y2="${yTop}" stroke="var(--border-strong)" stroke-dasharray="3 3" stroke-width="1"/>
         <line x1="${padL}" y1="${yMid}" x2="${w - padR}" y2="${yMid}" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1"/>
         <line x1="${padL}" y1="${yBot}" x2="${w - padR}" y2="${yBot}" stroke="var(--border-strong)" stroke-dasharray="3 3" stroke-width="1"/>
-        <text x="${padL + 2}" y="${yTop - 4}" fill="var(--text-muted)" font-size="9.5">${fmtP(maxV)}</text>
-        <text x="${padL + 2}" y="${yMid - 3}" fill="var(--text-muted)" font-size="9">${fmtP(midV)}</text>
-        <text x="${padL + 2}" y="${yBot - 4}" fill="var(--text-muted)" font-size="9.5">${fmtP(minV)}</text>
+        <text x="${padL + 2}" y="${yTop - 4}" fill="var(--text-muted)" font-size="9.5">${fmtY(maxV)}</text>
+        <text x="${padL + 2}" y="${yMid - 3}" fill="var(--text-muted)" font-size="9">${fmtY(midV)}</text>
+        <text x="${padL + 2}" y="${yBot - 4}" fill="var(--text-muted)" font-size="9.5">${fmtY(minV)}</text>
 
-        ${prevCloseY != null ? `<line x1="${padL}" y1="${prevCloseY}" x2="${w - padR}" y2="${prevCloseY}" stroke="var(--gold)" stroke-dasharray="4 3" stroke-width="1.1" opacity="0.85"/><text x="${w - padR - 2}" y="${Math.max(padT + 9, prevCloseY - 3)}" text-anchor="end" fill="var(--gold)" font-size="9.5">昨收 ${fmtP(prevClose)}</text>` : ""}
+        ${refY != null ? `<line x1="${padL}" y1="${refY}" x2="${w - padR}" y2="${refY}" stroke="var(--gold)" stroke-dasharray="4 3" stroke-width="1.1" opacity="0.85"/><text x="${w - padR - 2}" y="${Math.max(padT + 9, refY - 3)}" text-anchor="end" fill="var(--gold)" font-size="9.5">${esc(refLabel)}</text>` : ""}
         <path d="${areaD}" fill="url(#${gradId})"></path>
         <polyline points="${polyPts}" fill="none" stroke="${strokeColor}" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round"></polyline>
 
@@ -3273,14 +3324,14 @@ function renderLargeTrendChartHtml(trendData, dec) {
         <text x="${w - padR}" y="${h - 7}" text-anchor="end" fill="var(--text-muted)" font-size="10">${esc(fmtAxis(last.date))}</text>
       </svg>
       <div class="trend-source-foot muted">
-        <span>${isIntraday ? `今日实时分时 · 共 ${trendData.total_days || pts.length} 分钟` : `共 ${trendData.total_days || pts.length} 个交易日${trendData.range === "5y" && (trendData.total_days || pts.length) < 600 ? "（合约上市以来）" : " · 日K收盘"}`}</span>
+        <span>${isIntraday ? `今日实时分时 · 共 ${trendData.total_days || pts.length} 分钟` : `共 ${trendData.total_days || pts.length} 个交易日${trendData.range === "5y" && (trendData.total_days || pts.length) < 600 ? "（上市以来）" : pctMode ? " · 相对起点累计涨跌" : " · 日K收盘"}`}</span>
         <span>数据源：${esc(trendData.source || "-")}</span>
       </div>
     </div>
   `;
 }
 
-function bindTrendChartScrub(trendData, dec) {
+function bindTrendChartScrub(trendData, dec, pctMode = false) {
   const pts = (trendData?.points || []).filter((p) => Number(p?.price) > 0);
   const svg = document.getElementById("trendDetailSvg");
   if (!svg || pts.length < 2) return;
@@ -3302,6 +3353,31 @@ function bindTrendChartScrub(trendData, dec) {
   const lineEl = document.getElementById("trendCrossLine");
   const dotEl = document.getElementById("trendActiveDot");
 
+  const setValDisplay = (pt, isLatest = false) => {
+    const pct = firstVal > 0 ? ((Number(pt.price) - firstVal) / firstVal * 100) : 0;
+    const sign = pct > 0 ? "+" : "";
+    if (pctMode) {
+      if (dateEl) {
+        dateEl.textContent = isIntraday
+          ? `${pt.date.slice(5)}（较昨收）`
+          : `${pt.date}（相对起点）`;
+      }
+      if (valEl) {
+        valEl.textContent = `${sign}${pct.toFixed(2)}%`;
+        valEl.className = `num ${colorClass(pct)}`;
+      }
+    } else {
+      if (dateEl) {
+        if (isLatest) {
+          dateEl.textContent = isIntraday ? `${pt.date.slice(5)}（实时分时）` : `${pt.date}（最新收盘）`;
+        } else {
+          dateEl.textContent = isIntraday ? `${pt.date.slice(5)}（较昨收 ${sign}${pct.toFixed(2)}%）` : `${pt.date}（较起点 ${sign}${pct.toFixed(2)}%）`;
+        }
+      }
+      if (valEl) valEl.textContent = `${fmtP(pt.price)} ${trendData.unit || ""}`;
+    }
+  };
+
   const updateAtClientX = (clientX) => {
     const rect = svg.getBoundingClientRect();
     if (!rect.width) return;
@@ -3311,8 +3387,6 @@ function bindTrendChartScrub(trendData, dec) {
     if (!pt) return;
     const x = padL + (idx / (pts.length - 1)) * plotW;
     const y = span > 0 ? padT + (1 - (Number(pt.price) - minV) / span) * plotH : padT + plotH / 2;
-    const pct = firstVal > 0 ? ((Number(pt.price) - firstVal) / firstVal * 100) : 0;
-    const sign = pct > 0 ? "+" : "";
     if (lineEl) {
       lineEl.setAttribute("x1", x.toFixed(1));
       lineEl.setAttribute("x2", x.toFixed(1));
@@ -3322,8 +3396,7 @@ function bindTrendChartScrub(trendData, dec) {
       dotEl.setAttribute("cx", x.toFixed(1));
       dotEl.setAttribute("cy", y.toFixed(1));
     }
-    if (dateEl) dateEl.textContent = isIntraday ? `${pt.date.slice(5)}（较昨收 ${sign}${pct.toFixed(2)}%）` : `${pt.date}（较起点 ${sign}${pct.toFixed(2)}%）`;
-    if (valEl) valEl.textContent = `${fmtP(pt.price)} ${trendData.unit || ""}`;
+    setValDisplay(pt, false);
   };
 
   const resetToLatest = () => {
@@ -3335,8 +3408,7 @@ function bindTrendChartScrub(trendData, dec) {
       dotEl.setAttribute("cx", x.toFixed(1));
       dotEl.setAttribute("cy", y.toFixed(1));
     }
-    if (dateEl) dateEl.textContent = isIntraday ? `${last.date.slice(5)}（实时分时）` : `${last.date}（最新收盘）`;
-    if (valEl) valEl.textContent = `${fmtP(last.price)} ${trendData.unit || ""}`;
+    setValDisplay(last, true);
   };
 
   svg.onmousemove = (e) => updateAtClientX(e.clientX);
@@ -3379,17 +3451,56 @@ window.openAssetTrendModal = async (symbol, range = "1d", forceReload = false, r
     const isPinned = isSector && getPinnedSectorCurves().includes(symbol);
     const backLabel = backTab === "sectors" ? "← 返回行业涨跌" : "← 返回贵金属·大宗";
 
-    let bodyArea = "";
-    if (isLoading) {
-      bodyArea = `<div class="trend-empty-box muted">正在加载${esc(_TREND_RANGE_LABELS[rk])}历史曲线…</div>`;
-    } else if (isError || !hasPts) {
-      bodyArea = `<div class="trend-empty-box muted">暂未获取到历史曲线数据</div>`;
+    let statHeadHtml = "";
+    if (isSector) {
+      const heroPct = rangePct != null ? rangePct : (rk === "1d" && live ? Number(live.change_pct || 0) : null);
+      const heroCls = heroPct != null ? colorClass(heroPct) : "muted";
+      const heroSign = heroPct != null && heroPct > 0 ? "+" : "";
+      let rightMetricsHtml = `<div><span class="muted">区间分位</span> <b>--</b></div><div><span class="muted">距高点</span> <b>--</b></div>`;
+      if (hasPts) {
+        const pts = trendData.points;
+        const latestP = Number(pts[pts.length - 1].price);
+        const hi = Math.max(Number(trendData.high || 0), latestP);
+        const lo = Math.min(Number(trendData.low || latestP), latestP);
+        if (rk === "1d") {
+          const base1d = Number(trendData.prev_close || 0) > 0 ? Number(trendData.prev_close) : Number(pts[0].price);
+          const hiPct = base1d > 0 ? ((hi - base1d) / base1d) * 100 : 0;
+          const loPct = base1d > 0 ? ((lo - base1d) / base1d) * 100 : 0;
+          rightMetricsHtml = `
+            <div><span class="muted">日内最高</span> <b class="${colorClass(hiPct)}">${hiPct > 0 ? "+" : ""}${hiPct.toFixed(2)}%</b></div>
+            <div><span class="muted">日内最低</span> <b class="${colorClass(loPct)}">${loPct > 0 ? "+" : ""}${loPct.toFixed(2)}%</b></div>
+          `;
+        } else {
+          const spanP = hi - lo;
+          const posPct = spanP > 0 ? Math.max(0, Math.min(100, Math.round(((latestP - lo) / spanP) * 100))) : 50;
+          const posTag = posPct <= 25 ? "低位" : posPct <= 45 ? "中低" : posPct <= 65 ? "中位" : posPct <= 85 ? "中高" : "高位";
+          const ddPct = hi > 0 ? ((latestP - hi) / hi) * 100 : 0;
+          const ddTxt = ddPct >= -0.05 ? "区间新高" : `${ddPct.toFixed(1)}%`;
+          rightMetricsHtml = `
+            <div><span class="muted">区间分位</span> <b>${posPct}% · ${posTag}</b></div>
+            <div><span class="muted">距高点回撤</span> <b class="${ddPct < -15 ? "down" : ""}">${ddTxt}</b></div>
+          `;
+        }
+      }
+      statHeadHtml = `
+        <div class="trend-stat-head">
+          <div>
+            <div class="trend-cur-price num ${heroCls}">
+              ${heroPct != null ? `${heroSign}${heroPct.toFixed(2)}%` : "--"}
+              <span class="trend-unit muted">${esc(_TREND_RANGE_LABELS[rk])}涨跌</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:4px;">
+              ${rk !== "1d" && live
+                ? `<span class="trend-range-pill num ${colorClass(live.change_pct)}">今日 ${live.change_pct > 0 ? "+" : ""}${Number(live.change_pct).toFixed(2)}%</span>`
+                : ""}
+              <span class="muted" style="font-size:11px;">追踪 ${esc(live?.etf_name || symbol)} (${esc(symbol)})</span>
+            </div>
+          </div>
+          <div class="trend-hl-box num">${rightMetricsHtml}</div>
+        </div>
+      `;
     } else {
-      bodyArea = renderLargeTrendChartHtml(trendData, dec);
-    }
-
-    return `
-      <div class="trend-modal-wrap">
+      statHeadHtml = `
         <div class="trend-stat-head">
           <div>
             <div class="trend-cur-price num">
@@ -3408,6 +3519,21 @@ window.openAssetTrendModal = async (symbol, range = "1d", forceReload = false, r
             <div><span class="muted">区间最低</span> <b>${lowTxt}</b></div>
           </div>
         </div>
+      `;
+    }
+
+    let bodyArea = "";
+    if (isLoading) {
+      bodyArea = `<div class="trend-empty-box muted">正在加载${esc(_TREND_RANGE_LABELS[rk])}走势曲线…</div>`;
+    } else if (isError || !hasPts) {
+      bodyArea = `<div class="trend-empty-box muted">暂未获取到走势曲线数据</div>`;
+    } else {
+      bodyArea = renderLargeTrendChartHtml(trendData, dec, isSector);
+    }
+
+    return `
+      <div class="trend-modal-wrap">
+        ${statHeadHtml}
 
         <div class="seg-tabs" style="margin-bottom:10px;">
           ${["1d", "1m", "3m", "1y", "5y"].map((k) => `<button type="button" class="seg-btn ${rk === k ? "active" : ""}" onclick="openAssetTrendModal('${esc(symbol)}', '${k}', false, '${esc(backTab)}')">${_TREND_RANGE_LABELS[k]}</button>`).join("")}
@@ -3425,10 +3551,10 @@ window.openAssetTrendModal = async (symbol, range = "1d", forceReload = false, r
   };
 
   const titleSub = isSector && live?.etf_name && live.etf_name !== dispName ? `${live.etf_name} ${symbol}` : symbol;
-  const modalTitle = `${dispName} (${titleSub}) · 价格走势`;
+  const modalTitle = `${dispName} (${titleSub}) · ${isSector ? "板块走势" : "价格走势"}`;
   if (hasFreshCache) {
     openModal(modalTitle, buildShell(cachedEntry.data, false, false));
-    bindTrendChartScrub(cachedEntry.data, dec);
+    bindTrendChartScrub(cachedEntry.data, dec, isSector);
     return;
   }
 
@@ -3448,7 +3574,7 @@ window.openAssetTrendModal = async (symbol, range = "1d", forceReload = false, r
     const modalBackdrop = document.getElementById("modalBackdrop");
     if (modalBackdrop && !modalBackdrop.classList.contains("hidden")) {
       openModal(modalTitle, buildShell(res, false, false));
-      bindTrendChartScrub(res, dec);
+      bindTrendChartScrub(res, dec, isSector);
     }
   } catch (_) {
     if (state.activeTrendQuery !== cacheKey) return;
@@ -3564,8 +3690,8 @@ window.openMarketDetail = (tab = "indices") => {
               const spk = renderMiniSparkSvg(getSparkPoints(sec), sec.change_pct, "md_s_" + idx, 28);
               return `<div class="index-tile sector-curve-tile" onclick="openAssetTrendModal('${esc(sec.symbol)}', '1d', false, 'sectors')">
                 <div class="idx-name">${esc(sec.name)} <span class="muted" style="font-size:10px;">${esc(sec.symbol)}</span></div>
-                <div class="idx-price num">${Number(sec.price).toLocaleString("en-US", { minimumFractionDigits: 3, maximumFractionDigits: 3 })} <span class="muted" style="font-size:10px;">元</span></div>
-                <div class="idx-chg num ${cls}">${sign}${sec.change_pct.toFixed(2)}% · ${sign}${Number(sec.change || 0).toFixed(3)}</div>
+                <div class="idx-price num ${cls}">${sign}${sec.change_pct.toFixed(2)}% <span class="muted" style="font-size:10px; font-weight:500;">今日</span></div>
+                <div class="idx-chg num" data-sector-1m-slot="${esc(sec.symbol)}">${renderSector1mHtml(sec)}</div>
                 <div class="tile-spark-wrap modal-spark" data-spark-slot="${esc(sec.symbol)}">${spk}</div>
                 <div class="tile-foot-meta muted"><span>${esc(sec.updated_at || "")}</span><span>走势 ›</span></div>
               </div>`;
