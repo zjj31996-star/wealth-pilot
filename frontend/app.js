@@ -406,8 +406,35 @@ async function ensureTabData(tab, force = false) {
   }
 }
 
+function checkFrontendVersion(serverVer) {
+  if (!serverVer) return;
+  const meta = document.querySelector('meta[name="wp-fe-ver"]');
+  const curVer = meta ? (meta.getAttribute("content") || "").trim() : "";
+  if (!curVer || curVer === serverVer) return;
+  if (document.getElementById("wpUpdateBanner")) return;
+  const bar = document.createElement("div");
+  bar.id = "wpUpdateBanner";
+  bar.style.cssText =
+    "position:fixed; left:50%; transform:translateX(-50%); top:12px; z-index:9999; display:flex; align-items:center; gap:10px; padding:8px 14px; border-radius:999px; background:var(--primary,#2563eb); color:#fff; font-size:12.5px; font-weight:600; box-shadow:0 8px 24px rgba(15,23,42,0.28); cursor:pointer;";
+  bar.innerHTML = `<span>发现界面新版本</span><span style="padding:2px 9px; border-radius:999px; background:rgba(255,255,255,0.22);">点击立即更新</span>`;
+  bar.onclick = () => window.forceReloadApp();
+  document.body.appendChild(bar);
+}
+
+window.forceReloadApp = async () => {
+  try {
+    if ("caches" in window) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+  } catch (_) {}
+  const sep = location.pathname + "?_r=" + Date.now();
+  location.replace(sep);
+};
+
 async function refreshAll() {
   const boot = await api("/api/bootstrap");
+  checkFrontendVersion(boot.frontend_version);
   state.dashboard = boot.dashboard;
   state.accounts = boot.accounts || [];
   state.holdings = boot.holdings || [];
@@ -4189,6 +4216,7 @@ document.getElementById("btnSyncMarket").onclick = async () => {
   toast("正在同步最新行情…");
   try {
     const res = await api("/api/market/sync", { method: "POST" });
+    checkFrontendVersion(res.frontend_version);
     if (res.indices) state.indices = res.indices;
     if (res.dashboard) state.dashboard = res.dashboard;
     if (res.holdings) state.holdings = res.holdings;
@@ -4208,6 +4236,20 @@ document.getElementById("btnSyncMarket").onclick = async () => {
 if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
   navigator.serviceWorker.register("./sw.js").catch(() => {});
 }
+
+let _lastVisCheckTs = Date.now();
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState !== "visible") return;
+  if (Date.now() - _lastVisCheckTs < 60 * 1000) return;
+  _lastVisCheckTs = Date.now();
+  try {
+    const r = await fetch(`${state.serverUrl}/api/health`, { cache: "no-store" });
+    if (r.ok) {
+      const data = await r.json();
+      checkFrontendVersion(data?.frontend_version);
+    }
+  } catch (_) {}
+});
 
 applyTheme();
 (async function init() {

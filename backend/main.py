@@ -439,7 +439,7 @@ class LearningLogReq(BaseModel):
 # ---------- Auth Routes ----------
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
-    return {"status": "ok", "app": "WealthPilot", "version": "1.3.0"}
+    return {"status": "ok", "app": "WealthPilot", "version": "1.3.0", "frontend_version": _frontend_version()}
 
 
 @app.post("/api/auth/login")
@@ -575,6 +575,7 @@ def get_bootstrap(full: bool = False) -> Dict[str, Any]:
     budget = float(settings.get("monthly_budget") or 2000.0)
 
     payload: Dict[str, Any] = {
+        "frontend_version": _frontend_version(),
         "dashboard": {"summary": summary, "settings": settings},
         "accounts": list_accounts(),
         "holdings": enriched,
@@ -1264,6 +1265,7 @@ def api_sync_market() -> Dict[str, Any]:
     snap = record_today_snapshot()
     dashboard, holdings = _build_dashboard_and_holdings()
     return {
+        "frontend_version": _frontend_version(),
         "sync": res,
         "snapshot": snap,
         "indices": indices,
@@ -1585,16 +1587,22 @@ if FRONTEND_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
 
+def _frontend_version() -> str:
+    app_mtime = int((FRONTEND_DIR / "app.js").stat().st_mtime) if (FRONTEND_DIR / "app.js").exists() else 0
+    css_mtime = int((FRONTEND_DIR / "styles.css").stat().st_mtime) if (FRONTEND_DIR / "styles.css").exists() else 0
+    return f"{app_mtime}_{css_mtime}"
+
+
 @app.get("/{full_path:path}")
 def serve_spa(full_path: str, request: Request):
     if full_path.startswith("api/"):
         return JSONResponse({"detail": "Not Found"}, status_code=404)
     index_file = FRONTEND_DIR / "index.html"
     if index_file.exists():
-        app_mtime = int((FRONTEND_DIR / "app.js").stat().st_mtime) if (FRONTEND_DIR / "app.js").exists() else 0
-        css_mtime = int((FRONTEND_DIR / "styles.css").stat().st_mtime) if (FRONTEND_DIR / "styles.css").exists() else 0
-        ver = f"{app_mtime}_{css_mtime}"
+        ver = _frontend_version()
         html = index_file.read_text(encoding="utf-8")
         html = html.replace("./styles.css", f"./styles.css?v={ver}").replace("./app.js", f"./app.js?v={ver}")
+        if "</head>" in html:
+            html = html.replace("</head>", f'<meta name="wp-fe-ver" content="{ver}" />\n</head>', 1)
         return HTMLResponse(html, headers=NO_CACHE)
     return JSONResponse({"message": "WealthPilot API is running"})
