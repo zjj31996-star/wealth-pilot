@@ -244,6 +244,140 @@ function renderGrowthSVG(snaps, mode) {
   </svg>`;
 }
 
+function buildDailyProfitRows(summary) {
+  const snaps = Array.isArray(summary?.snapshots) ? summary.snapshots : [];
+  const todayStr = String(summary?.as_of || "").slice(0, 10) || new Date().toISOString().slice(0, 10);
+  const rows = snaps.map((snap, idx) => {
+    const prev = idx > 0 ? snaps[idx - 1] : null;
+    const pnl = snap.daily_pnl !== undefined && snap.daily_pnl !== null
+      ? Number(snap.daily_pnl)
+      : (prev ? Number((Number(snap.total_profit || 0) - Number(prev.total_profit || 0)).toFixed(2)) : Number(snap.day_profit || 0));
+    let pct = snap.daily_pct !== undefined && snap.daily_pct !== null ? Number(snap.daily_pct) : 0;
+    if ((snap.daily_pct === undefined || snap.daily_pct === null) && prev && Number(prev.unit_nav) > 0 && Number(snap.unit_nav) > 0) {
+      pct = Number((((Number(snap.unit_nav) / Number(prev.unit_nav)) - 1) * 100).toFixed(2));
+    }
+    return {
+      date: String(snap.snap_date || "").slice(0, 10),
+      pnl: Number(pnl.toFixed(2)),
+      pct: Number(pct.toFixed(2)),
+      total_profit: Number(snap.total_profit || 0),
+      total_assets: Number(snap.total_assets || 0),
+      net_principal: Number(snap.net_principal || 0),
+      unit_nav: Number(snap.unit_nav || 1),
+      is_est: false,
+      confirmed_pnl: Number(pnl.toFixed(2)),
+    };
+  });
+
+  if (summary?.has_intraday_est && summary.est_day_profit !== undefined && summary.est_day_profit !== null) {
+    const estVal = Number(summary.est_day_profit || 0);
+    const prevRow = rows.length ? (rows[rows.length - 1].date === todayStr ? rows[rows.length - 2] : rows[rows.length - 1]) : null;
+    const baseAssets = prevRow?.total_assets > 0 ? prevRow.total_assets : Number(summary.total_assets || 0);
+    const estPct = baseAssets > 0 ? Number(((estVal / baseAssets) * 100).toFixed(2)) : 0;
+    const existingToday = rows.find((r) => r.date === todayStr);
+    if (existingToday) {
+      existingToday.confirmed_pnl = existingToday.pnl;
+      existingToday.pnl = Number(estVal.toFixed(2));
+      existingToday.pct = estPct;
+      existingToday.is_est = true;
+    } else if (Number(summary.total_assets || 0) > 0) {
+      rows.push({
+        date: todayStr,
+        pnl: Number(estVal.toFixed(2)),
+        pct: estPct,
+        total_profit: Number(summary.total_profit || 0),
+        total_assets: Number(summary.total_assets || 0),
+        net_principal: Number(summary.net_principal || 0),
+        unit_nav: prevRow?.unit_nav || 1,
+        is_est: true,
+        confirmed_pnl: Number(summary.day_profit || 0),
+      });
+    }
+  }
+  return rows;
+}
+
+function fmtCompactDaily(v) {
+  if (state.hideAmounts) return "***";
+  const n = Number(v || 0);
+  const abs = Math.abs(n);
+  if (abs < 0.005) return "0";
+  const sign = n > 0 ? "+" : "-";
+  if (abs >= 10000) return `${sign}${(abs / 10000).toFixed(1)}w`;
+  if (abs >= 1000) return `${sign}${(abs / 1000).toFixed(1)}k`;
+  if (abs >= 100) return `${sign}${Math.round(abs)}`;
+  return `${sign}${abs.toFixed(1)}`;
+}
+
+function renderDailyProfitBarSVG(rows, opts = {}) {
+  const list = (rows || []).slice(-(opts.maxBars || 24));
+  if (!list.length) {
+    return `<div class="muted" style="text-align:center; padding: 26px 0;">暂无每日收益快照，完成首次行情同步后自动记录</div>`;
+  }
+  const w = 440, h = opts.height || 156, padL = 46, padR = 14, padT = 16, padB = 26;
+  const plotW = w - padL - padR, plotH = h - padT - padB;
+  const vals = list.map((r) => Number(r.pnl || 0));
+  const maxPos = Math.max(0, ...vals);
+  const minNeg = Math.min(0, ...vals);
+  const span = Math.max(maxPos - minNeg, 1);
+  const topV = maxPos > 0 ? maxPos * 1.15 : span * 0.2;
+  const botV = minNeg < 0 ? minNeg * 1.15 : -span * 0.2;
+  const totalSpan = Math.max(topV - botV, 1);
+  const yOf = (v) => padT + ((topV - v) / totalSpan) * plotH;
+  const yZero = yOf(0);
+  const slotW = plotW / list.length;
+  const barW = Math.max(5, Math.min(22, slotW * 0.64));
+  const fmtAxis = (v) => {
+    if (state.hideAmounts) return "***";
+    const abs = Math.abs(v);
+    const s = v > 0 ? "+" : v < 0 ? "-" : "";
+    if (abs >= 10000) return `${s}${(abs / 10000).toFixed(1)}w`;
+    if (abs >= 1000) return `${s}${(abs / 1000).toFixed(1)}k`;
+    return `${s}${Math.round(abs)}`;
+  };
+  const clickable = !!opts.selectable;
+  const selectedDate = opts.selectedDate || "";
+
+  const bars = list
+    .map((r, i) => {
+      const cx = padL + slotW * (i + 0.5);
+      const x = cx - barW / 2;
+      const yVal = yOf(r.pnl);
+      const barY = Math.min(yZero, yVal);
+      const barH = Math.max(2, Math.abs(yVal - yZero));
+      const fill = r.pnl > 0 ? "var(--up)" : r.pnl < 0 ? "var(--down)" : "var(--border-strong)";
+      const isSel = selectedDate && r.date === selectedDate;
+      const op = r.is_est ? "0.72" : isSel ? "1" : "0.88";
+      const stroke = isSel ? `stroke="var(--text)" stroke-width="1.3"` : "";
+      const clickAttr = clickable
+        ? `style="cursor:pointer;" onclick="selectDailyProfitDate('${esc(r.date)}')"`
+        : `style="cursor:pointer;" onclick="openAssetBreakdown('calendar', '${esc(r.date)}')"`;
+      return `<g ${clickAttr}>
+        <title>${esc(r.date)} ${r.is_est ? "(盘中估) " : ""}${state.hideAmounts ? "***" : fmtSigned(r.pnl)} (${fmtSigned(r.pct, "%")})</title>
+        <rect x="${x.toFixed(1)}" y="${barY.toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" rx="2.5" fill="${fill}" opacity="${op}" ${stroke}/>
+      </g>`;
+    })
+    .join("");
+
+  const midIdx = Math.floor((list.length - 1) / 2);
+  const firstLbl = list[0].date.slice(5);
+  const midLbl = list.length >= 5 ? list[midIdx].date.slice(5) : "";
+  const lastLbl = list[list.length - 1].date.slice(5);
+
+  return `<svg viewBox="0 0 ${w} ${h}" style="width:100%; height:auto; display:block;">
+    <line x1="${padL}" y1="${padT}" x2="${w - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="3 3"/>
+    <line x1="${padL}" y1="${yZero.toFixed(1)}" x2="${w - padR}" y2="${yZero.toFixed(1)}" stroke="var(--border-strong)" stroke-width="1.2"/>
+    <line x1="${padL}" y1="${padT + plotH}" x2="${w - padR}" y2="${padT + plotH}" stroke="var(--border)" stroke-dasharray="3 3"/>
+    <text x="${padL - 7}" y="${padT + 4}" text-anchor="end" fill="var(--text-muted)" font-size="9.5">${fmtAxis(topV)}</text>
+    <text x="${padL - 7}" y="${(yZero + 3.5).toFixed(1)}" text-anchor="end" fill="var(--text-muted)" font-size="9.5">0</text>
+    <text x="${padL - 7}" y="${padT + plotH + 3}" text-anchor="end" fill="var(--text-muted)" font-size="9.5">${fmtAxis(botV)}</text>
+    ${bars}
+    <text x="${padL}" y="${h - 6}" fill="var(--text-muted)" font-size="10">${esc(firstLbl)}</text>
+    ${midLbl ? `<text x="${(padL + plotW / 2).toFixed(1)}" y="${h - 6}" text-anchor="middle" fill="var(--text-muted)" font-size="10">${esc(midLbl)}</text>` : ""}
+    <text x="${w - padR}" y="${h - 6}" text-anchor="end" fill="var(--text-muted)" font-size="10">${esc(lastLbl)}</text>
+  </svg>`;
+}
+
 // ---------- Data Loading ----------
 async function ensureTabData(tab, force = false) {
   if (!state.token) return;
@@ -617,16 +751,31 @@ function renderOverview() {
 
     <div class="card">
       <div class="card-header">
-        <h3 class="card-title">${ICONS.trend} 成长与投入曲线</h3>
-        <div style="display:flex; gap:5px;">
+        <h3 class="card-title">${ICONS.trend} 成长与每日收益</h3>
+        <div style="display:flex; gap:5px; flex-wrap:wrap;">
           <button class="btn btn-xs ${state.chartMode === "asset" ? "" : "btn-ghost"}" onclick="setChartMode('asset')">资产/本金</button>
           <button class="btn btn-xs ${state.chartMode === "nav" ? "" : "btn-ghost"}" onclick="setChartMode('nav')">个人净值</button>
+          <button class="btn btn-xs ${state.chartMode === "daily" ? "" : "btn-ghost"}" onclick="setChartMode('daily')">每日收益</button>
         </div>
       </div>
-      <div>${renderGrowthSVG(s.snapshots, state.chartMode)}</div>
-      <div class="muted" style="margin-top:8px;">
-        ${state.chartMode === "asset" ? "蓝实线为总资产，灰虚线为累计投入本金" : "基金单位净值法（基准 1.000），剔除加仓干扰衡量真实投资水平"}
-      </div>
+      <div>${state.chartMode === "daily" ? renderDailyProfitBarSVG(buildDailyProfitRows(s), { maxBars: 24 }) : renderGrowthSVG(s.snapshots, state.chartMode)}</div>
+      ${(() => {
+        const dRows = buildDailyProfitRows(s);
+        const recent = dRows.slice(-24);
+        const winCnt = recent.filter((r) => r.pnl > 0).length;
+        const lossCnt = recent.filter((r) => r.pnl < 0).length;
+        const sumPnl = recent.reduce((acc, r) => acc + r.pnl, 0);
+        const winRate = winCnt + lossCnt > 0 ? Math.round((winCnt / (winCnt + lossCnt)) * 100) : 0;
+        const tipTxt = state.chartMode === "daily"
+          ? `近${recent.length}日：红${winCnt}天 / 绿${lossCnt}天 (胜率${winRate}%) · 合计 ${fmtSigned(sumPnl, "", true)}`
+          : state.chartMode === "asset"
+            ? "蓝实线为总资产，灰虚线为累计投入本金"
+            : "基金单位净值法（基准 1.000），剔除加仓干扰衡量真实投资水平";
+        return `<div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-top:8px;">
+          <span class="muted" style="font-size:11.5px;">${tipTxt}</span>
+          <button type="button" class="btn btn-xs btn-soft" onclick="openAssetBreakdown('calendar')">收益日历与明细 →</button>
+        </div>`;
+      })()}
     </div>
 
     <div class="card">
@@ -2656,12 +2805,188 @@ document.querySelectorAll(".nav-btn").forEach((btn) => { btn.onclick = () => swi
 document.getElementById("modalClose").onclick = closeModal;
 document.getElementById("modalBackdrop").onclick = (e) => { if (e.target.id === "modalBackdrop") closeModal(); };
 
-window.openAssetBreakdown = (tab = "overview") => {
+window.shiftDailyCalMonth = (delta) => {
+  const base = state.dailyCalMonth || new Date().toISOString().slice(0, 7);
+  const [y, m] = base.split("-").map(Number);
+  const dt = new Date(y, (m || 1) - 1 + delta, 1);
+  state.dailyCalMonth = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}`;
+  state.dailyCalSelectedDate = "";
+  openAssetBreakdown("calendar");
+};
+
+window.jumpDailyCalLatest = () => {
+  state.dailyCalMonth = "";
+  state.dailyCalSelectedDate = "";
+  openAssetBreakdown("calendar");
+};
+
+window.selectDailyProfitDate = (dateStr) => {
+  if (!dateStr) return;
+  state.dailyCalMonth = dateStr.slice(0, 7);
+  state.dailyCalSelectedDate = dateStr;
+  openAssetBreakdown("calendar");
+};
+
+function renderDailyProfitCalendarBody(s) {
+  const allRows = buildDailyProfitRows(s);
+  const latestDate = allRows.length ? allRows[allRows.length - 1].date : (String(s.as_of || "").slice(0, 10) || new Date().toISOString().slice(0, 10));
+  const latestMonth = latestDate.slice(0, 7);
+  const curMonth = state.dailyCalMonth || latestMonth;
+  const [yr, mo] = curMonth.split("-").map(Number);
+
+  const byDate = {};
+  allRows.forEach((r) => { byDate[r.date] = r; });
+  const monthRows = allRows.filter((r) => r.date.startsWith(curMonth));
+
+  const mTotal = monthRows.reduce((acc, r) => acc + r.pnl, 0);
+  const mWin = monthRows.filter((r) => r.pnl > 0).length;
+  const mLoss = monthRows.filter((r) => r.pnl < 0).length;
+  const mWinRate = mWin + mLoss > 0 ? Math.round((mWin / (mWin + mLoss)) * 100) : 0;
+  const bestRow = monthRows.length ? monthRows.reduce((a, b) => (b.pnl > a.pnl ? b : a), monthRows[0]) : null;
+  const worstRow = monthRows.length ? monthRows.reduce((a, b) => (b.pnl < a.pnl ? b : a), monthRows[0]) : null;
+
+  let selDate = state.dailyCalSelectedDate;
+  if (!selDate || !selDate.startsWith(curMonth) || !byDate[selDate]) {
+    selDate = monthRows.length ? monthRows[monthRows.length - 1].date : "";
+  }
+  const selRow = selDate ? byDate[selDate] : null;
+  const todayStr = String(s.as_of || "").slice(0, 10);
+
+  // Build Monday-first calendar cells
+  const firstDayObj = new Date(yr, mo - 1, 1);
+  const startOffset = (firstDayObj.getDay() + 6) % 7; // Mon=0 .. Sun=6
+  const daysInMonth = new Date(yr, mo, 0).getDate();
+  const weekdays = ["一", "二", "三", "四", "五", "六", "日"];
+
+  const cells = [];
+  for (let i = 0; i < startOffset; i++) {
+    cells.push(`<div class="profit-cal-cell empty"></div>`);
+  }
+  for (let d = 1; d <= daysInMonth; d++) {
+    const ds = `${yr}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    const r = byDate[ds];
+    const isToday = ds === todayStr;
+    const isSel = ds === selDate;
+    if (r) {
+      const tone = r.pnl > 0 ? "day-up" : r.pnl < 0 ? "day-down" : "day-flat";
+      const valTxt = `${r.is_est ? "估" : ""}${fmtCompactDaily(r.pnl)}`;
+      cells.push(`<div class="profit-cal-cell has-data ${tone} ${isSel ? "is-selected" : ""} ${isToday ? "is-today" : ""}" onclick="selectDailyProfitDate('${ds}')">
+        <div class="cal-day-num">${d}</div>
+        <div class="cal-day-val num">${esc(valTxt)}</div>
+      </div>`);
+    } else {
+      cells.push(`<div class="profit-cal-cell ${isToday ? "is-today" : ""}">
+        <div class="cal-day-num muted">${d}</div>
+        <div class="cal-day-val muted" style="opacity:0.35;">-</div>
+      </div>`);
+    }
+  }
+
+  const fmtWd = (ds) => {
+    const [yy, mm, dd] = ds.split("-").map(Number);
+    const w = new Date(yy, mm - 1, dd).getDay();
+    return "周" + ["日", "一", "二", "三", "四", "五", "六"][w];
+  };
+
+  const detailHtml = selRow
+    ? `<div class="daily-detail-card">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+          <div>
+            <span style="font-weight:700; font-size:13px;">${esc(selRow.date)} ${fmtWd(selRow.date)}</span>
+            ${selRow.is_est
+              ? `<span class="pill" style="margin-left:6px; font-size:10px; padding:1px 6px; background:rgba(59,130,246,0.12); color:#2563eb;">盘中估值</span>`
+              : `<span class="pill pill-down" style="margin-left:6px; font-size:10px; padding:1px 6px;">收盘快照</span>`}
+          </div>
+          <div style="text-align:right;">
+            <span class="num ${colorClass(selRow.pnl)}" style="font-weight:800; font-size:15px;">${fmtSigned(selRow.pnl, "", true)}</span>
+            <span class="num ${colorClass(selRow.pct)}" style="font-size:12px; font-weight:700; margin-left:5px;">(${fmtSigned(selRow.pct, "%")})</span>
+          </div>
+        </div>
+        <div class="daily-detail-meta num">
+          <span>累计总盈亏 <b class="${colorClass(selRow.total_profit)}">${fmtSigned(selRow.total_profit, "", true)}</b></span>
+          <span>当日${s.track_cash ? "总资产" : "在投市值"} <b>${fmtMoney(selRow.total_assets, true)}</b></span>
+          <span>个人净值 <b>${selRow.unit_nav.toFixed(4)}</b></span>
+        </div>
+      </div>`
+    : `<div class="muted" style="text-align:center; padding:10px 0; font-size:12px;">${yr}年${mo}月暂无收益快照记录</div>`;
+
+  const listRows = [...monthRows]
+    .reverse()
+    .map((r) => {
+      const isSel = r.date === selDate;
+      return `<div class="sector-rank-row ${isSel ? "daily-row-active" : ""}" style="cursor:pointer;" onclick="selectDailyProfitDate('${esc(r.date)}')">
+        <div>
+          <div style="font-weight:700; font-size:12.5px; display:flex; align-items:center; gap:6px;">
+            <span>${esc(r.date.slice(5))} ${fmtWd(r.date)}</span>
+            ${r.is_est ? `<span class="pill" style="font-size:9.5px; padding:1px 5px; background:rgba(59,130,246,0.12); color:#2563eb;">盘中估</span>` : ""}
+          </div>
+          <div class="muted num" style="font-size:11px;">累计 ${fmtSigned(r.total_profit, "", true)} · 净值 ${r.unit_nav.toFixed(4)}</div>
+        </div>
+        <div style="text-align:right;">
+          <div class="num ${colorClass(r.pnl)}" style="font-weight:700; font-size:13.5px;">${fmtSigned(r.pnl, "", true)}</div>
+          <div class="num ${colorClass(r.pct)}" style="font-size:11px;">${fmtSigned(r.pct, "%")}</div>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  return `
+    <div style="margin-bottom:12px;">
+      <div class="cal-month-bar">
+        <button type="button" class="btn btn-xs btn-ghost" onclick="shiftDailyCalMonth(-1)">‹ 上月</button>
+        <div style="display:flex; align-items:center; gap:6px;">
+          <strong style="font-size:14px;">${yr}年${String(mo).padStart(2, "0")}月</strong>
+          ${curMonth !== latestMonth ? `<button type="button" class="btn btn-xs btn-soft" onclick="jumpDailyCalLatest()">回最新</button>` : ""}
+        </div>
+        <button type="button" class="btn btn-xs btn-ghost" onclick="shiftDailyCalMonth(1)">下月 ›</button>
+      </div>
+
+      <div class="indices-grid cols-3-fixed" style="margin-bottom:10px;">
+        <div class="index-tile" style="cursor:default;">
+          <div class="idx-name">本月收益合计</div>
+          <div class="idx-price num ${colorClass(mTotal)}" style="font-size:13.5px;">${fmtSigned(mTotal, "", true)}</div>
+          <div class="muted" style="font-size:10px;">${monthRows.length} 个记录日</div>
+        </div>
+        <div class="index-tile" style="cursor:default;">
+          <div class="idx-name">红盘 / 绿盘</div>
+          <div class="idx-price num" style="font-size:13px;"><span class="up">${mWin}红</span> · <span class="down">${mLoss}绿</span></div>
+          <div class="muted" style="font-size:10px;">日胜率 ${mWinRate}%</div>
+        </div>
+        <div class="index-tile" style="cursor:default;">
+          <div class="idx-name">单日极值</div>
+          <div class="idx-chg num up" style="font-size:11px; margin-top:2px;">最高 ${bestRow ? fmtCompactDaily(bestRow.pnl) : "--"}</div>
+          <div class="idx-chg num down" style="font-size:11px;">最低 ${worstRow ? fmtCompactDaily(worstRow.pnl) : "--"}</div>
+        </div>
+      </div>
+
+      <div class="profit-cal-head">${weekdays.map((w) => `<span>${w}</span>`).join("")}</div>
+      <div class="profit-cal-grid">${cells.join("")}</div>
+
+      ${detailHtml}
+
+      ${monthRows.length >= 2 ? `<div style="margin-top:10px;">
+        <div class="indices-label"><span>本月每日收益柱状图（点击柱子切换日期）</span><span>红盈 · 绿亏</span></div>
+        ${renderDailyProfitBarSVG(monthRows, { height: 132, maxBars: 31, selectable: true, selectedDate: selDate })}
+      </div>` : ""}
+
+      <div class="divider-top" style="margin-top:10px;">
+        <div class="indices-label"><span>本月每日收益明细（最新在前）</span><span>共 ${monthRows.length} 天</span></div>
+        <div class="sector-rank-list">${listRows || '<div class="muted">当月暂无记录</div>'}</div>
+      </div>
+    </div>
+  `;
+}
+
+window.openAssetBreakdown = (tab = "overview", focusDate = "") => {
   const dash = state.dashboard;
   if (!dash) return;
   const s = dash.summary;
   const total = Math.max(0, Number(s.total_assets || 0));
-  const activeTab = tab === "day" ? "day" : "overview";
+  const activeTab = tab === "day" ? "day" : tab === "calendar" ? "calendar" : "overview";
+  if (focusDate) {
+    state.dailyCalMonth = focusDate.slice(0, 7);
+    state.dailyCalSelectedDate = focusDate;
+  }
 
   const bucketRows = (s.allocations || [])
     .map((a) => `<div class="legend-row" style="padding:5px 0;">
@@ -2810,22 +3135,24 @@ window.openAssetBreakdown = (tab = "overview") => {
   `;
 
   const displayDayProfit = s.has_intraday_est ? s.est_day_profit : s.day_profit;
+  const calBody = activeTab === "calendar" ? renderDailyProfitCalendarBody(s) : "";
   openModal(
-    "总资产与分布详情",
+    "总资产与每日收益",
     `<div>
       <div class="indices-grid cols-4" style="margin-bottom:12px;">
         <div class="index-tile" style="cursor:pointer; ${activeTab === "overview" ? "border-color:var(--primary);" : ""}" onclick="openAssetBreakdown('overview')"><div class="idx-name">${s.track_cash ? "总资产" : "在投总市值"}</div><div class="idx-price num">${fmtMoney(s.total_assets, true)}</div></div>
         <div class="index-tile" style="cursor:pointer;" onclick="openAssetBreakdown('overview')"><div class="idx-name">净投入本金</div><div class="idx-price num">${fmtMoney(s.net_principal, true)}</div></div>
-        <div class="index-tile" style="cursor:pointer;" onclick="openAssetBreakdown('overview')"><div class="idx-name">累计盈亏</div><div class="idx-price num ${colorClass(s.total_profit)}">${fmtSigned(s.total_profit, "", true)}</div></div>
+        <div class="index-tile" style="cursor:pointer; ${activeTab === "calendar" ? "border-color:var(--primary);" : ""}" onclick="openAssetBreakdown('calendar')"><div class="idx-name">累计盈亏</div><div class="idx-price num ${colorClass(s.total_profit)}">${fmtSigned(s.total_profit, "", true)}</div></div>
         <div class="index-tile" style="cursor:pointer; ${activeTab === "day" ? "border-color:var(--primary);" : ""}" onclick="openAssetBreakdown('day')"><div class="idx-name">${s.has_intraday_est ? "今日估值" : "今日盈亏"}</div><div class="idx-price num ${colorClass(displayDayProfit)}">${fmtSigned(displayDayProfit, "", true)}</div></div>
       </div>
 
       <div class="seg-tabs" style="margin-bottom:12px;">
         <button type="button" class="seg-btn ${activeTab === "overview" ? "active" : ""}" onclick="openAssetBreakdown('overview')">总资产分布</button>
-        <button type="button" class="seg-btn ${activeTab === "day" ? "active" : ""}" onclick="openAssetBreakdown('day')">今日盈亏分布</button>
+        <button type="button" class="seg-btn ${activeTab === "day" ? "active" : ""}" onclick="openAssetBreakdown('day')">今日盈亏</button>
+        <button type="button" class="seg-btn ${activeTab === "calendar" ? "active" : ""}" onclick="openAssetBreakdown('calendar')">每日收益</button>
       </div>
 
-      ${activeTab === "day" ? dayBody : overviewBody}
+      ${activeTab === "day" ? dayBody : activeTab === "calendar" ? calBody : overviewBody}
 
       <button type="button" class="btn btn-full btn-soft" onclick="closeModal(); switchTab('warehouse');">去仓库管理持仓 →</button>
     </div>`

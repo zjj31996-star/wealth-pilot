@@ -331,6 +331,24 @@ def compute_portfolio_summary() -> Dict[str, Any]:
     with get_conn() as conn:
         snaps = [dict(r) for r in conn.execute("SELECT * FROM daily_snapshots ORDER BY snap_date ASC").fetchall()]
 
+    for i, s in enumerate(snaps):
+        if i == 0:
+            dp = round(float(s.get("day_profit") or 0.0), 2)
+            np0 = float(s.get("net_principal") or 0.0)
+            dp_pct = round((dp / np0 * 100.0), 2) if np0 > 0 else round((float(s.get("unit_nav") or 1.0) - 1.0) * 100.0, 2)
+        else:
+            prev_s = snaps[i - 1]
+            dp = round(float(s["total_profit"]) - float(prev_s["total_profit"]), 2)
+            prev_nav = float(prev_s.get("unit_nav") or 0.0)
+            cur_nav = float(s.get("unit_nav") or 0.0)
+            if prev_nav > 0 and cur_nav > 0:
+                dp_pct = round(((cur_nav / prev_nav) - 1.0) * 100.0, 2)
+            else:
+                prev_assets = float(prev_s.get("total_assets") or 0.0)
+                dp_pct = round((dp / prev_assets * 100.0), 2) if prev_assets > 0 else 0.0
+        s["daily_pnl"] = dp
+        s["daily_pct"] = dp_pct
+
     max_drawdown_pct = 0.0
     peak_nav = 0.0
     for s in snaps:
