@@ -931,8 +931,8 @@ function renderWarehouse() {
                   </span>
                 </div>
               </div>
-              <div class="muted divider-top num" style="display:flex; justify-content:space-between; font-size:11.5px; gap:8px;">
-                <span>持有 ${Number(h.shares).toFixed(2)}${esc(h.unit_label)} · 成本 ${Number(h.avg_cost).toFixed(priceDecimals)}</span>
+              <div class="muted divider-top num" style="display:flex; justify-content:space-between; font-size:11.5px; gap:8px; flex-wrap:wrap;">
+                <span>持有 ${Number(h.shares).toFixed(2)}${esc(h.unit_label)} · 买入 ${fmtMoney(h.cost_value ?? (h.shares * h.avg_cost), true)} (均价 ${Number(h.avg_cost).toFixed(priceDecimals)})</span>
                 <span>${priceTag}</span>
               </div>
               ${(h.thesis || "").trim() ? `<div class="muted" style="margin-top:6px;">备注：${esc(h.thesis)}</div>` : ""}
@@ -3058,10 +3058,11 @@ window.openAssetBreakdown = (tab = "overview", focusDate = "") => {
             : ` · 持有${h.holding_days}天`
           : "";
       const subTxt = (h.sub_tags || "").trim() ? ` [${esc(h.sub_tags)}]` : "";
+      const costVal = h.cost_value ?? (Number(h.shares || 0) * Number(h.avg_cost || 0));
       return `<div class="sector-rank-row">
         <div>
           <div style="font-weight:700; font-size:12.5px;">${esc(h.name)} <span class="muted num">${esc(h.code)}</span></div>
-          <div class="muted" style="font-size:11px;">#${esc(h.sector)}${subTxt} · 占比 ${pct}%${holdTxt}</div>
+          <div class="muted num" style="font-size:11px;">#${esc(h.sector)}${subTxt} · 买入 ${fmtMoney(costVal, true)} · 占比 ${pct}%${holdTxt}</div>
         </div>
         <div style="text-align:right;">
           <div class="num" style="font-weight:700; font-size:13px;">${fmtMoney(h.market_value, true)}</div>
@@ -3109,11 +3110,12 @@ window.openAssetBreakdown = (tab = "overview", focusDate = "") => {
           : "未出今日净值";
       const rightCls = isToday ? colorClass(dPnl) : hasEst ? colorClass(ePnl) : "muted";
       const rightPctCls = isToday ? colorClass(dPct) : hasEst ? colorClass(ePct) : "muted";
+      const costVal = h.cost_value ?? (Number(h.shares || 0) * Number(h.avg_cost || 0));
       return `<div class="sector-rank-row">
         <div style="min-width:0; flex:1; padding-right:8px;">
           <div style="font-weight:700; font-size:12.5px;">${esc(h.name)} <span class="muted num">${esc(h.code)}</span></div>
           <div style="margin-top:3px; display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
-            <span class="muted" style="font-size:11px;">#${esc(h.sector)} · 市值 ${fmtMoney(h.market_value, true)}</span>
+            <span class="muted num" style="font-size:11px;">#${esc(h.sector)} · 买入 ${fmtMoney(costVal, true)} · 市值 ${fmtMoney(h.market_value, true)}</span>
           </div>
           <div style="margin-top:3px;">${subStatus}</div>
         </div>
