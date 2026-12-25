@@ -24,6 +24,7 @@ from .analytics import (
     simulate_incremental_rebalance,
 )
 from .db import (
+    _today_cn_str,
     approve_draft,
     clean_asset_name,
     clear_ai_messages,
@@ -45,6 +46,8 @@ from .db import (
     edit_transaction,
     execute_dca_plan,
     get_all_settings_public,
+    get_pinned_sector_curves,
+    get_readonly_api_key,
     get_setting,
     init_db,
     list_accounts,
@@ -64,6 +67,7 @@ from .db import (
     reject_draft,
     reset_ai_usage_stats,
     restore_db_backup,
+    rotate_readonly_api_key,
     save_ai_profile,
     save_allocation_targets,
     set_setting,
@@ -181,6 +185,32 @@ def require_auth(
         if _verify_token(authorization[7:].strip()):
             return
     raise HTTPException(status_code=401, detail="请先登录解锁您的个人理财仓库")
+
+
+def require_readonly_auth(
+    request: Request,
+    x_readonly_key: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+) -> None:
+    """Read-only endpoint guard: accepts dedicated X-Readonly-Key (with rate limit) or normal auth."""
+    if x_readonly_key is not None:
+        ro_ip = f"ro:{_get_client_ip(request)}"
+        _check_login_rate_limit(ro_ip)
+        stored_ro = get_readonly_api_key()
+        if stored_ro and hmac.compare_digest(x_readonly_key.strip(), stored_ro):
+            _LOGIN_FAILS.pop(ro_ip, None)
+            return
+        _record_login_fail(ro_ip)
+        raise HTTPException(status_code=401, detail="无效的只读密钥 (X-Readonly-Key)")
+    if x_api_key:
+        stored = get_setting("api_key", "")
+        if stored and hmac.compare_digest(x_api_key, stored):
+            return
+    if authorization and authorization.startswith("Bearer "):
+        if _verify_token(authorization[7:].strip()):
+            return
+    raise HTTPException(status_code=401, detail="缺少只读鉴权头 X-Readonly-Key")
 
 
 # ---------- Schemas ----------
@@ -647,6 +677,278 @@ def put_settings(req: SettingsUpdateReq) -> Dict[str, Any]:
             activate=True,
         )
     return get_all_settings_public()
+
+
+@app.post("/api/settings/rotate-readonly-key", dependencies=[Depends(require_auth)])
+def api_rotate_readonly_key() -> Dict[str, Any]:
+    rotate_readonly_api_key()
+    return get_all_settings_public()
+
+
+@app.get("/api/readonly/daily-brief", dependencies=[Depends(require_readonly_auth)])
+def api_readonly_daily_brief(days: int = 10):
+    """Compact, structured, read-only daily portfolio & market brief for external assistants (e.g. Muse)."""
+    days = max(1, min(30, int(days or 10)))
+    raw_holdings = [h for h in list_holdings() if float(h.get("shares") or 0) > 0]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_est = pool.submit(_enrich_holdings_intraday, raw_holdings)
+        f_idx = pool.submit(fetch_market_indices, False)
+        summary = compute_portfolio_summary()
+        enriched = f_est.result()
+        try:
+            indices = f_idx.result() or {}
+        except Exception:
+            indices = {}
+
+    total_assets = float(summary.get("total_assets") or 0.0)
+    confirmed_count = 0
+    estimate_count = 0
+    pending_count = 0
+    est_updated_at = None
+    display_day_total = 0.0
+    holding_items: List[Dict[str, Any]] = []
+
+    for h in enriched:
+        is_confirmed = bool(h.get("price_is_today"))
+        has_est = (not is_confirmed) and (h.get("est_day_pnl") is not None)
+        if is_confirmed:
+            nav_type = "confirmed"
+            confirmed_count += 1
+            d_pnl = round(float(h.get("day_pnl") or 0.0), 2)
+            d_pct = round(float(h.get("day_pct") or 0.0), 2)
+            p_src = "官方净值/实时价"
+            p_upd = str(h.get("price_updated_at") or "")
+            display_day_total += d_pnl
+        elif has_est:
+            nav_type = "estimate"
+            estimate_count += 1
+            d_pnl = round(float(h.get("est_day_pnl") or 0.0), 2)
+            d_pct = round(float(h.get("est_day_pct") or 0.0), 2)
+            p_src = str(h.get("est_source") or "盘中估值")
+            p_upd = str(h.get("est_updated_at") or "")
+            if not est_updated_at and p_upd:
+                est_updated_at = p_upd
+            display_day_total += d_pnl
+        else:
+            nav_type = "pending"
+            pending_count += 1
+            d_pnl = 0.0
+            d_pct = 0.0
+            p_src = "待晚间公布净值"
+            p_upd = str(h.get("price_updated_at") or "")
+
+        mv = round(float(h.get("market_value") or 0.0), 2)
+        cost_val = round(float(h.get("cost_value") or (float(h.get("shares") or 0) * float(h.get("avg_cost") or 0))), 2)
+        weight_pct = round((mv / total_assets * 100.0), 2) if total_assets > 0 else 0.0
+        holding_items.append(
+            {
+                "code": str(h.get("code") or ""),
+                "name": str(h.get("name") or ""),
+                "category": str(h.get("category") or ""),
+                "category_label": str(h.get("category_label") or ""),
+                "sector": str(h.get("sector") or ""),
+                "sub_tags": str(h.get("sub_tags") or ""),
+                "unit_label": str(h.get("unit_label") or "份"),
+                "shares": round(float(h.get("shares") or 0.0), 4),
+                "avg_cost": round(float(h.get("avg_cost") or 0.0), 4),
+                "cost_value": cost_val,
+                "current_price": round(float(h.get("current_price") or 0.0), 4),
+                "market_value": mv,
+                "weight_pct": weight_pct,
+                "unrealized_pnl": round(float(h.get("unrealized_pnl") or 0.0), 2),
+                "unrealized_pnl_pct": round(float(h.get("unrealized_pnl_pct") or 0.0), 2),
+                "nav_type": nav_type,
+                "day_pnl": d_pnl,
+                "day_pct": d_pct,
+                "est_price": h.get("est_price"),
+                "price_source": p_src,
+                "price_updated_at": p_upd,
+                "holding_days": h.get("holding_days"),
+                "free_7d_shares": h.get("free_7d_shares"),
+                "locked_7d_shares": h.get("locked_7d_shares"),
+                "next_free_7d_date": h.get("next_free_7d_date"),
+            }
+        )
+
+    display_day_total = round(display_day_total, 2)
+    overall_nav_type = "estimate" if estimate_count > 0 else ("confirmed" if confirmed_count > 0 else "pending")
+    brief_window = "intraday_estimate" if estimate_count > 0 else "post_close_confirmed"
+    today_cn = _today_cn_str()
+
+    # Recent daily profits sequence (newest first)
+    snaps = summary.get("snapshots") or []
+    recent_daily: List[Dict[str, Any]] = []
+    for snap in snaps[-days:]:
+        d_str = str(snap.get("snap_date") or "")[:10]
+        is_today_est = d_str == today_cn and overall_nav_type == "estimate"
+        dp = display_day_total if is_today_est else round(float(snap.get("daily_pnl") or snap.get("day_profit") or 0.0), 2)
+        dp_pct = (
+            round((dp / total_assets * 100.0), 2) if (is_today_est and total_assets > 0)
+            else round(float(snap.get("daily_pct") or 0.0), 2)
+        )
+        recent_daily.append(
+            {
+                "date": d_str,
+                "pnl": dp,
+                "pct": dp_pct,
+                "nav_type": "estimate" if is_today_est else "confirmed",
+                "total_profit": round(float(snap.get("total_profit") or 0.0), 2),
+                "unit_nav": round(float(snap.get("unit_nav") or 1.0), 4),
+            }
+        )
+    if today_cn and (not recent_daily or recent_daily[-1]["date"] != today_cn) and total_assets > 0:
+        recent_daily.append(
+            {
+                "date": today_cn,
+                "pnl": display_day_total,
+                "pct": round((display_day_total / total_assets * 100.0), 2),
+                "nav_type": overall_nav_type,
+                "total_profit": round(float(summary.get("total_profit") or 0.0), 2),
+                "unit_nav": recent_daily[-1]["unit_nav"] if recent_daily else 1.0,
+            }
+        )
+    recent_daily.reverse()
+
+    # Resolve pinned sectors + 1m change (fast, cached, graceful fallback)
+    pinned_syms = get_pinned_sector_curves()
+    sector_lookup: Dict[str, Dict[str, Any]] = {}
+    for sec in indices.get("sectors") or []:
+        sector_lookup[str(sec.get("symbol") or "")] = sec
+        for sub in sec.get("sub_sectors") or []:
+            sector_lookup.setdefault(str(sub.get("symbol") or ""), sub)
+
+    pinned_sectors: List[Dict[str, Any]] = []
+    if pinned_syms:
+        def _fetch_1m_pct(sym: str) -> Optional[float]:
+            try:
+                t = fetch_asset_trend(sym, "1m")
+                return round(float(t.get("change_pct")), 2) if t.get("points") else None
+            except Exception:
+                return None
+
+        with ThreadPoolExecutor(max_workers=min(4, len(pinned_syms))) as pool:
+            f_map = {sym: pool.submit(_fetch_1m_pct, sym) for sym in pinned_syms}
+            for sym in pinned_syms:
+                it = sector_lookup.get(sym)
+                if not it:
+                    continue
+                pinned_sectors.append(
+                    {
+                        "symbol": sym,
+                        "name": str(it.get("name") or sym),
+                        "etf_name": str(it.get("etf_name") or ""),
+                        "change_pct": round(float(it.get("change_pct") or 0.0), 2),
+                        "change_1m_pct": f_map[sym].result(),
+                        "updated_at": str(it.get("updated_at") or ""),
+                    }
+                )
+
+    watchlist_hits = [
+        {
+            "name": w.get("name"),
+            "code": w.get("code"),
+            "sector": w.get("sector"),
+            "current_price": w.get("current_price"),
+            "target_entry_price": w.get("target_entry_price"),
+        }
+        for w in list_watchlist()
+        if w.get("hit_target") and w.get("status") != "entered"
+    ]
+
+    brief = {
+        "schema_version": "1.0",
+        "generated_at": str(summary.get("as_of") or ""),
+        "trade_date": today_cn,
+        "brief_window": brief_window,
+        "overview": {
+            "track_cash": bool(summary.get("track_cash", False)),
+            "total_assets": summary.get("total_assets"),
+            "total_holdings_value": summary.get("total_holdings_value"),
+            "total_cash": summary.get("total_cash"),
+            "net_principal": summary.get("net_principal"),
+            "total_profit": summary.get("total_profit"),
+            "total_return_pct": summary.get("total_return_pct"),
+            "holdings_count": summary.get("holdings_count"),
+            "equity_ratio_pct": summary.get("equity_ratio"),
+            "risk_max_equity_pct": summary.get("risk_max_equity_pct"),
+            "single_sector_max_pct": summary.get("single_sector_max_pct"),
+            "max_drawdown_pct": summary.get("max_drawdown_pct"),
+            "xirr_pct": summary.get("xirr_pct"),
+            "holding_span_days": summary.get("holding_span_days"),
+            "day_pnl": {
+                "display_pnl": display_day_total,
+                "nav_type": overall_nav_type,
+                "confirmed_pnl": round(float(summary.get("day_profit") or 0.0), 2),
+                "confirmed_count": confirmed_count,
+                "estimate_count": estimate_count,
+                "pending_count": pending_count,
+                "est_updated_at": est_updated_at,
+            },
+        },
+        "holdings": holding_items,
+        "allocations": [
+            {
+                "category": a["category"],
+                "label": a["label"],
+                "value": a["value"],
+                "actual_pct": a["actual_pct"],
+                "target_pct": a["target_pct"],
+                "max_pct": a["max_pct"],
+            }
+            for a in (summary.get("allocations") or [])
+        ],
+        "sector_exposure": summary.get("sector_exposure") or [],
+        "recent_daily_profits": recent_daily,
+        "market": {
+            "fetched_at": str(indices.get("fetched_at") or ""),
+            "a_share_turnover": indices.get("a_share_turnover"),
+            "metals": [
+                {
+                    "symbol": m.get("symbol"),
+                    "name": m.get("name"),
+                    "price": m.get("price"),
+                    "unit": m.get("unit"),
+                    "change_pct": m.get("change_pct"),
+                }
+                for m in (indices.get("gold") or [])
+            ],
+            "commodities": [
+                {
+                    "symbol": c.get("symbol"),
+                    "name": c.get("name"),
+                    "price": c.get("price"),
+                    "unit": c.get("unit"),
+                    "change_pct": c.get("change_pct"),
+                }
+                for c in (indices.get("commodities") or [])
+            ],
+            "cn_indices": [
+                {
+                    "symbol": x.get("symbol"),
+                    "name": x.get("name"),
+                    "price": x.get("price"),
+                    "change_pct": x.get("change_pct"),
+                }
+                for x in (indices.get("cn") or [])[:6]
+            ],
+            "pinned_sectors": pinned_sectors,
+        },
+        "reminders": {
+            "alerts": summary.get("alerts") or [],
+            "due_dca_plans": [
+                {
+                    "holding_name": p.get("holding_name"),
+                    "amount": p.get("amount"),
+                    "frequency": p.get("frequency"),
+                    "day_of_period": p.get("day_of_period"),
+                }
+                for p in (summary.get("due_dca_plans") or [])
+            ],
+            "watchlist_hits": watchlist_hits,
+            "pending_drafts_count": summary.get("pending_drafts_count", 0),
+        },
+    }
+    return JSONResponse(brief, headers=NO_CACHE)
 
 
 class AiProfileSaveReq(BaseModel):

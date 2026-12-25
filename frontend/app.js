@@ -2414,9 +2414,23 @@ function renderSettings() {
     </div>
 
     <div class="card">
-      <div class="card-header"><h3 class="card-title">安全与小豆 API 密钥</h3></div>
+      <div class="card-header"><h3 class="card-title">安全与 API 密钥</h3></div>
       <div class="form-group">
-        <label>小豆自动化 API Key（Header: X-API-Key）</label>
+        <label>外部 AI 只读简报接口（供 Muse 等助手定时拉取 · 仅只读、不可改账）</label>
+        <div class="inline-input-btn" style="margin-bottom:6px;">
+          <input type="text" readonly value="${esc((state.serverUrl || location.origin).replace(/\/+$/, ""))}/api/readonly/daily-brief" id="readonlyUrlInput" />
+          <button type="button" class="btn btn-sm btn-ghost" onclick="copyInputVal('readonlyUrlInput', '只读接口地址已复制')">复制</button>
+        </div>
+        <label style="font-size:11.5px; color:var(--text-sec);">只读密钥（Header: <code>X-Readonly-Key</code> · 请直接填进外部 AI 加密入口，勿发聊天记录）</label>
+        <div class="inline-input-btn">
+          <input type="password" readonly value="${esc(st.readonly_api_key || "")}" id="readonlyKeyInput" />
+          <button type="button" class="btn btn-sm btn-ghost" onclick="toggleInputVis('readonlyKeyInput', this)">显示</button>
+          <button type="button" class="btn btn-sm btn-ghost" onclick="copyInputVal('readonlyKeyInput', '只读密钥已复制')">复制</button>
+          <button type="button" class="btn btn-sm btn-soft" onclick="rotateReadonlyKey()">重置</button>
+        </div>
+      </div>
+      <div class="form-group divider-top">
+        <label>小豆自动化 API Key（Header: X-API-Key · 读写权限）</label>
         <div class="inline-input-btn">
           <input type="password" readonly value="${esc(st.api_key)}" id="apiKeyInput" />
           <button type="button" class="btn btn-sm btn-ghost" onclick="toggleApiKeyVis(this)">显示</button>
@@ -2755,14 +2769,30 @@ window.saveAllocations = async () => {
   await api("/api/allocations", { method: "PUT", body: JSON.stringify({ items: Object.values(map) }) });
   state.rebalanceSim = null; toast("目标配比已保存"); await refreshAll();
 };
-window.toggleApiKeyVis = (btn) => {
-  const inp = document.getElementById("apiKeyInput");
+window.toggleInputVis = (id, btn) => {
+  const inp = document.getElementById(id);
   if (!inp) return;
   const show = inp.type === "password";
   inp.type = show ? "text" : "password";
   if (btn) btn.textContent = show ? "隐藏" : "显示";
 };
-window.copyApiKey = async () => { await navigator.clipboard.writeText(document.getElementById("apiKeyInput").value); toast("API Key 已复制"); };
+window.copyInputVal = async (id, msg) => {
+  const inp = document.getElementById(id);
+  if (!inp) return;
+  await navigator.clipboard.writeText(inp.value);
+  toast(msg || "已复制");
+};
+window.rotateReadonlyKey = async () => {
+  if (!confirm("确定重置只读密钥吗？重置后旧密钥会立即失效，需要在 Muse 中更新新密钥。")) return;
+  try {
+    const updated = await api("/api/settings/rotate-readonly-key", { method: "POST" });
+    if (state.dashboard) state.dashboard.settings = updated;
+    renderSettings();
+    toast("只读密钥已重置");
+  } catch (err) { toast(err.message); }
+};
+window.toggleApiKeyVis = (btn) => window.toggleInputVis("apiKeyInput", btn);
+window.copyApiKey = async () => window.copyInputVal("apiKeyInput", "API Key 已复制");
 window.loadDemo = async () => { await api("/api/demo/load", { method: "POST" }); state.rebalanceSim = null; toast("已加载演示成长仓库"); await refreshAll(); switchTab("overview"); };
 window.clearDemo = async () => {
   if (!confirm("确定清空仓库数据吗？（内置 16 节技巧库会保留）")) return;

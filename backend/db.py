@@ -575,6 +575,22 @@ def switch_ai_profile(slot: str) -> Dict[str, Any]:
     return get_all_settings_public()
 
 
+def get_readonly_api_key() -> str:
+    """Return dedicated read-only API key for external brief consumers (lazy init, never touches main api_key)."""
+    cur = get_setting("readonly_api_key", "").strip()
+    if not cur:
+        cur = f"wpr_{secrets.token_urlsafe(24)}"
+        set_setting("readonly_api_key", cur)
+    return cur
+
+
+def rotate_readonly_api_key() -> str:
+    """Generate and persist a new read-only API key without affecting main api_key or AI keys."""
+    new_key = f"wpr_{secrets.token_urlsafe(24)}"
+    set_setting("readonly_api_key", new_key)
+    return new_key
+
+
 def get_pinned_sector_curves() -> List[str]:
     """Return user's pinned sector/sub-sector ETF symbols for home sparkline strip (max 6)."""
     raw = get_setting("pinned_sector_curves", '["562500"]')
@@ -605,6 +621,7 @@ def get_all_settings_public() -> Dict[str, Any]:
     return {
         "password_is_default": get_setting("password_is_default", "1") == "1",
         "api_key": get_setting("api_key", ""),
+        "readonly_api_key": get_readonly_api_key(),
         "monthly_budget": float(get_setting("monthly_budget", "2000")),
         "risk_max_equity_pct": float(get_setting("risk_max_equity_pct", "50")),
         "single_sector_max_pct": float(get_setting("single_sector_max_pct", "15")),
